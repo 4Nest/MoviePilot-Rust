@@ -80,11 +80,14 @@ fn parse_field_specs(fields: &Bound<'_, PyDict>) -> PyResult<Option<Vec<FieldSpe
         let Some(case_selectors) = parse_case_selectors(&config)? else {
             return Ok(None);
         };
+        let Some(text_filters) = parse_text_filters(config.get_item("filters")?)? else {
+            return Ok(None);
+        };
         specs.push(FieldSpec::new(
             key.extract::<String>()?,
             get_optional_string(&config, "text")?,
             get_optional_string(&config, "default_value")?,
-            parse_text_filters(config.get_item("filters")?)?,
+            text_filters,
             query,
             case_selectors,
         ));
@@ -137,39 +140,40 @@ fn parse_case_selectors(config: &Bound<'_, PyDict>) -> PyResult<Option<Vec<(Sele
     Ok(Some(selectors))
 }
 
-/// 将 Python filters 数组转换为类型化文本过滤器。
-fn parse_text_filters(filters: Option<Bound<'_, PyAny>>) -> PyResult<Vec<TextFilter>> {
+/// 将 Python filters 数组转换为类型化文本过滤器；存在不支持的过滤器或无效正则时返回 None 触发整体回退。
+fn parse_text_filters(filters: Option<Bound<'_, PyAny>>) -> PyResult<Option<Vec<TextFilter>>> {
     let Some(filters) = filters.filter(|value| !value.is_none()) else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
     let Ok(filters) = filters.cast::<PyList>() else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
     let mut parsed = Vec::new();
     for item in filters.iter() {
         let filter = item.cast::<PyDict>()?;
         let Some(name) = get_optional_string(filter, "name")? else {
-            continue;
+            return Ok(None);
         };
         let args = filter.get_item("args")?;
-        if let Some(filter) = parse_text_filter(&name, args.as_ref())? {
-            parsed.push(filter);
-        }
+        let Some(parsed_filter) = parse_text_filter(&name, args.as_ref())? else {
+            return Ok(None);
+        };
+        parsed.push(parsed_filter);
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
-/// 将单条动态 filter 配置转换为纯 Rust 枚举。
+/// 将单条动态 filter 配置转换为纯 Rust 枚举；未知 filter 或无效正则返回 None。
 fn parse_text_filter(name: &str, args: Option<&Bound<'_, PyAny>>) -> PyResult<Option<TextFilter>> {
     let filter = match name {
         "re_search" => {
             let Some((pattern, index)) = parse_string_index_args(args)? else {
                 return Ok(None);
             };
-            TextFilter::ReSearch {
-                pattern,
-                group_index: index,
-            }
+            let Some(filter) = TextFilter::re_search(&pattern, index) else {
+                return Ok(None);
+            };
+            filter
         }
         "split" => {
             let Some((delimiter, index)) = parse_string_index_args(args)? else {

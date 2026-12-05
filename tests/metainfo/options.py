@@ -138,7 +138,7 @@ RELEASE_GROUPS = {
         "N(?:oGroup|T(?:b|G))",
         "PandaMoon",
         "SMURF",
-        "T(?:EPES|aengoo|rollHD )",
+        "T(?:EPES|aengoo|rollHD)",
     ],
     "anime": [
         "ANi",

@@ -1,6 +1,28 @@
 use super::selector::{QuerySpec, SelectorPlan};
 use std::collections::{BTreeMap, HashSet};
 
+const RE_SEARCH_BACKTRACK_LIMIT: usize = 10_000;
+
+/// Indexer `re_search` 预编译正则，优先使用线性时间 `regex::Regex`，含 lookaround 时回退带回溯上限的 `fancy_regex`。
+pub(crate) enum CompiledRegex {
+    Standard(regex::Regex),
+    Fancy(Box<fancy_regex::Regex>),
+}
+
+impl CompiledRegex {
+    /// 在构造期编译正则表达式，非法正则返回 None。
+    pub(crate) fn compile(pattern: &str) -> Option<Self> {
+        if let Ok(regex) = regex::Regex::new(pattern) {
+            return Some(Self::Standard(regex));
+        }
+        fancy_regex::RegexBuilder::new(pattern)
+            .backtrack_limit(RE_SEARCH_BACKTRACK_LIMIT)
+            .build()
+            .ok()
+            .map(|regex| Self::Fancy(Box::new(regex)))
+    }
+}
+
 pub(crate) struct FieldSpec {
     pub(super) name: String,
     pub(super) text_template: Option<String>,
@@ -22,15 +44,42 @@ pub(crate) enum OutputValue {
 pub(crate) type ParsedRow = BTreeMap<String, OutputValue>;
 
 pub(crate) enum TextFilter {
-    ReSearch { pattern: String, group_index: i64 },
-    Split { delimiter: String, index: i64 },
-    Replace { from: String, to: String },
-    DateParse { format: String },
+    ReSearch {
+        regex: CompiledRegex,
+        group_index: i64,
+    },
+    Split {
+        delimiter: String,
+        index: i64,
+    },
+    Replace {
+        from: String,
+        to: String,
+    },
+    DateParse {
+        format: String,
+    },
     DateEnglishElapsed,
     Strip,
-    Lstrip { chars: String },
-    AppendLeft { value: String },
-    QueryString { key: String },
+    Lstrip {
+        chars: String,
+    },
+    AppendLeft {
+        value: String,
+    },
+    QueryString {
+        key: String,
+    },
+}
+
+impl TextFilter {
+    /// 预编译 `re_search` 过滤器正则，无效正则返回 None。
+    pub(crate) fn re_search(pattern: &str, group_index: i64) -> Option<Self> {
+        Some(Self::ReSearch {
+            regex: CompiledRegex::compile(pattern)?,
+            group_index,
+        })
+    }
 }
 
 pub(crate) struct CategoryMap {

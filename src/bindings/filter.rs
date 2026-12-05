@@ -84,7 +84,7 @@ fn run_filter(
     let groups = parse_filter_groups(groups)?;
     let matcher = parse_rule_matcher(rule_set)?;
     let torrents = parse_torrents(torrent_list, matcher.match_fields())?;
-    let media = parse_media_snapshot(mediainfo)?;
+    let media = parse_media_snapshot(mediainfo, matcher.tmdb_fields())?;
     let metainfo_options = parse_options(metainfo_options)?;
     let (matches, messages) = py
         .detach(|| {
@@ -181,6 +181,11 @@ fn parse_torrent_snapshot(
     let labels = object_string_list(torrent, "labels")?;
     let fields = selected_object_fields(torrent, match_fields, &title, &description, &labels)?;
     let pub_minutes = pub_minutes_from_py(torrent)?;
+    let pri_order = torrent
+        .getattr("pri_order")
+        .ok()
+        .and_then(|value| value.extract::<i64>().ok())
+        .unwrap_or(0);
     Ok(TorrentSnapshot::new(
         site_name,
         title,
@@ -191,82 +196,43 @@ fn parse_torrent_snapshot(
         object_optional_i64(torrent, "seeders")?.unwrap_or(0),
         object_optional_f64(torrent, "downloadvolumefactor")?,
         pub_minutes,
+        pri_order,
     ))
 }
 
-/// 从 Python MediaInfo 对象抽取 TMDB 规则需要的字段。
-fn parse_media_snapshot(mediainfo: Option<&Bound<'_, PyAny>>) -> PyResult<MediaSnapshot> {
+/// 从 Python MediaInfo 对象按需抽取 TMDB 规则引用的全部字段（支持 `@property` 与动态属性）。
+fn parse_media_snapshot(
+    mediainfo: Option<&Bound<'_, PyAny>>,
+    tmdb_fields: &HashSet<String>,
+) -> PyResult<MediaSnapshot> {
     let mut values = HashMap::new();
     let Some(media) = mediainfo.filter(|media| !media.is_none()) else {
         return Ok(MediaSnapshot::new(false, values));
     };
-    for attr in [
-        "type",
-        "category",
-        "original_language",
-        "tmdb_id",
-        "imdb_id",
-        "tvdb_id",
-        "douban_id",
-        "bangumi_id",
-        "collection_id",
-        "origin_country",
-        "genre_ids",
-        "production_countries",
-        "spoken_languages",
-        "languages",
-    ] {
+    for attr in tmdb_fields {
         let attr_values = media_attr_values(media, attr)?;
         if !attr_values.is_empty() {
-            values.insert(attr.to_string(), attr_values);
-        }
-    }
-    if let Ok(dict_value) = media.getattr("__dict__") {
-        if let Ok(dict) = dict_value.cast_into::<PyDict>() {
-            for (key, value) in dict.iter() {
-                let key = key.extract::<String>()?;
-                if values.contains_key(&key) || value.is_none() {
-                    continue;
-                }
-                let attr_values = if key == "production_countries" {
-                    production_country_values(&value)?
-                } else {
-                    py_any_to_string_list(&value)?
-                        .into_iter()
-                        .map(|item| item.to_uppercase())
-                        .collect::<Vec<_>>()
-                };
-                if !attr_values.is_empty() {
-                    values.insert(key, attr_values);
-                }
-            }
+            values.insert(attr.clone(), attr_values);
         }
     }
     Ok(MediaSnapshot::new(true, values))
 }
 
-/// 抽取媒体字段值并统一转为大写字符串列表。
+/// 抽取媒体字段值并统一转为大写字符串列表，空列表与 falsy 值对齐 Python `if not info_value` 返回空列表。
 fn media_attr_values(media: &Bound<'_, PyAny>, attr: &str) -> PyResult<Vec<String>> {
     let Ok(value) = media.getattr(attr) else {
         return Ok(Vec::new());
     };
-    if value.is_none() {
+    if value.is_none() || !value.is_truthy()? {
         return Ok(Vec::new());
     }
     if attr == "production_countries" {
         return production_country_values(&value);
     }
-    let mut result = py_any_to_string_list(&value)?
+    Ok(py_any_to_string_list(&value)?
         .into_iter()
         .map(|item| item.to_uppercase())
-        .collect::<Vec<_>>();
-    if result.is_empty() {
-        let text = value.str()?.to_str()?.to_uppercase();
-        if !text.is_empty() {
-            result.push(text);
-        }
-    }
-    Ok(result)
+        .collect())
 }
 
 /// 从 TMDB production_countries 字段提取国家代码。

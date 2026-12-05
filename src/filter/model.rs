@@ -10,6 +10,7 @@ pub(crate) struct FilterGroup {
 pub(crate) struct RuleMatcher {
     rules: HashMap<String, RuleSpec>,
     match_fields: HashSet<String>,
+    tmdb_fields: HashSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -34,6 +35,7 @@ pub(crate) struct TorrentSnapshot {
     pub(super) seeders: i64,
     pub(super) downloadvolumefactor: Option<f64>,
     pub(super) pub_minutes: f64,
+    pub(super) pri_order: i64,
 }
 
 pub(crate) struct MediaSnapshot {
@@ -42,15 +44,17 @@ pub(crate) struct MediaSnapshot {
 }
 
 impl FilterGroup {
-    /// 从组名和优先级规则字符串构建过滤组，无有效层级时返回空。
+    /// 从组名和优先级规则字符串构建过滤组，空白规则字符串返回空；非空时保留空层级以对齐 Python 校验语义。
     pub(crate) fn new(name: String, rule_string: String) -> Option<Self> {
-        let levels = rule_string
+        let trimmed = rule_string.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let levels = trimmed
             .split('>')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
+            .map(|value| value.trim().to_string())
             .collect::<Vec<_>>();
-        (!levels.is_empty()).then_some(Self {
+        Some(Self {
             name,
             rule_string,
             levels,
@@ -62,20 +66,30 @@ impl RuleMatcher {
     /// 从已经完成边界转换的规则集合构建匹配器。
     pub(crate) fn new(rules: HashMap<String, RuleSpec>) -> Self {
         let mut match_fields = HashSet::new();
+        let mut tmdb_fields = HashSet::new();
         for rule in rules.values() {
             for field in &rule.match_fields {
                 match_fields.insert(field.clone());
+            }
+            for field in rule.tmdb.keys() {
+                tmdb_fields.insert(field.clone());
             }
         }
         Self {
             rules,
             match_fields,
+            tmdb_fields,
         }
     }
 
     /// 返回 Python 边界需要提前提取的动态种子字段集合。
     pub(crate) fn match_fields(&self) -> &HashSet<String> {
         &self.match_fields
+    }
+
+    /// 返回 Python 边界需要提取的 TMDB 媒体属性集合（含 `@property`）。
+    pub(crate) fn tmdb_fields(&self) -> &HashSet<String> {
+        &self.tmdb_fields
     }
 
     /// 根据规则名读取已经类型化的规则。
@@ -97,6 +111,7 @@ impl TorrentSnapshot {
         seeders: i64,
         downloadvolumefactor: Option<f64>,
         pub_minutes: f64,
+        pri_order: i64,
     ) -> Self {
         Self {
             site_name,
@@ -108,23 +123,16 @@ impl TorrentSnapshot {
             seeders,
             downloadvolumefactor,
             pub_minutes,
+            pri_order,
         }
     }
 
-    /// 拼接默认匹配内容：标题、副标题和标签。
+    /// 拼接默认匹配内容：标题、副标题和标签（空字段不拼入字面量 "None"）。
     pub(super) fn default_content(&self) -> String {
         format!(
             "{} {} {}",
-            if self.title.is_empty() {
-                "None"
-            } else {
-                &self.title
-            },
-            if self.description.is_empty() {
-                "None"
-            } else {
-                &self.description
-            },
+            self.title,
+            self.description,
             self.labels.join(" ")
         )
     }

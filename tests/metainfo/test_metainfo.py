@@ -672,6 +672,91 @@ class MetaInfoPublicEntryTest(TestCase):
         )
         self.assertIn("粤语残片", parsed["cn_name"])
 
+    def test_zero_numeric_title_token_is_preserved_before_markers(self):
+        """片名结尾的单个 0 属于标题，不能被当作噪声词元丢弃。"""
+        titles = [
+            "Example.Show.0.S01E15.2018.1080p.BluRay.x265.10bit.FLAC.2.0.2Audio-GROUP",
+            "Example.Show 0 S01E01",
+            "Example.Show.0.2018.1080p.BluRay-GROUP",
+        ]
+        for title in titles:
+            with self.subTest(title=title):
+                parsed = moviepilot_rust.parse_metainfo_fast(title, "", build_options())
+                self.assertEqual(parsed["en_name"], "Example Show 0")
+
+    def test_zero_fragment_after_number_still_dropped(self):
+        """音轨分数中的前导零不能写进片名。"""
+        cases = {
+            "Example.Movie.2.0.2021.1080p.BluRay.x265-GROUP": "Example Movie 2",
+            "Example.Show.NCED.01.mkv": "Example Show Nced",
+        }
+        for title, expected in cases.items():
+            with self.subTest(title=title):
+                parsed = moviepilot_rust.parse_metainfo_fast(title, "", build_options())
+                self.assertEqual(parsed["en_name"], expected)
+
+    def test_zero_title_token_in_numeric_prefixed_sequel(self):
+        """纯数字前缀的编号续作同样保留末尾的 0，季集与年份不受影响。"""
+        parsed = moviepilot_rust.parse_metainfo_fast(
+            "ID.0.S01E01.2017.1080p.BluRay.x265.10bit.FLAC.2.0-GROUP", "", build_options()
+        )
+        self.assertEqual(parsed["en_name"], "Id 0")
+        self.assertEqual(parsed["year"], "2017")
+        self.assertEqual(parsed["begin_season"], 1)
+        self.assertEqual(parsed["begin_episode"], 1)
+
+    def test_crc32_checksum_does_not_become_episode(self):
+        """8 位十六进制 CRC32 校验码（如 [B7858E21]）不得被误识别为集数。"""
+        titles = [
+            "[AI-Raws] 機動戦士ガンダム 第08MS小隊 ノンクレジットOP (BD HEVC 1440x1080 FLAC)[B7858E21].mkv",
+            "[AI-Raws] 機動戦士ガンダム 第08MS小隊 ノンクレジットOP (BD HEVC 1440x1080 FLAC)(B7858E21).mkv",
+            "[AI-Raws] 機動戦士ガンダム 第08MS小隊 ノンクレジットOP (BD HEVC 1440x1080 FLAC)【B7858E21】.mkv",
+            "Show.2026.1080p.BD.FLAC.B7858E21.mkv",
+            "Another.Show.2026.1080p.WEB-DL.[A1F2E005].mkv",
+        ]
+        for title in titles:
+            with self.subTest(title=title):
+                parsed = moviepilot_rust.parse_metainfo_fast(title, None, build_options())
+                self.assertIsNone(parsed["begin_episode"])
+                self.assertIsNone(parsed["begin_season"])
+
+    def test_real_episodes_and_numeric_dates_survive_crc32_filter(self):
+        """排除 CRC32 校验码后，正常集数（含 S01E21）、年份和纯数字日期应继续保留。"""
+        ep_parsed = moviepilot_rust.parse_metainfo_fast(
+            "Show S01E21 [B7858E21].mkv", None, build_options()
+        )
+        self.assertEqual(ep_parsed["type"], "电视剧")
+        self.assertEqual(ep_parsed["begin_season"], 1)
+        self.assertEqual(ep_parsed["begin_episode"], 21)
+
+        movie_parsed = moviepilot_rust.parse_metainfo_fast(
+            "Movie 2026 (20260101) [A1B2C3D4].mkv", None, build_options()
+        )
+        self.assertEqual(movie_parsed["year"], "2026")
+        self.assertIsNone(movie_parsed["begin_episode"])
+
+    def test_explicit_episode_overrides_prior_bare_digit_guess(self):
+        """片名含 2-3 位裸数字时，后续显式 SxxEyy 必须覆盖前置误猜集号。"""
+        cases = [
+            ("Mobile.Suit.Gundam.00.S01E01.2007.1080p.BluRay.x265.FLAC.2.0-FROGE.mkv", 1, 1, None),
+            ("Mobile.Suit.Gundam.00.S01E25.2007.1080p.BluRay.x265.FLAC.2.0-FROGE.mkv", 1, 25, None),
+            ("Mobile.Suit.Gundam.00.S02E24.2007.1080p.BluRay.x265.FLAC.2.0-FROGE.mkv", 2, 24, None),
+            ("Mobile.Suit.Gundam.00.S01E25.[7CFEE642].mkv", 1, 25, None),
+            ("The.100.S02E05.1080p.WEB-DL.H264.mkv", 2, 5, None),
+            ("Brooklyn.99.S05E12.1080p.WEB-DL.H264.mkv", 5, 12, None),
+            ("地球百子.100.S02E05.1080p.WEB-DL.H264.mkv", 2, 5, None),
+            ("神烦警探.99.S05E12.1080p.WEB-DL.H264.mkv", 5, 12, None),
+            ("Show.00.01.S01E25.1080p.mkv", 1, 25, None),
+            ("Show.00.S01E01.S01E02.1080p.mkv", 1, 1, 2),
+            ("Show.01.1080p.WEB-DL.mkv", 1, 1, None),
+        ]
+        for title, season, ep, ep_end in cases:
+            with self.subTest(title=title):
+                parsed = moviepilot_rust.parse_metainfo_fast(title, "", build_options())
+                self.assertEqual(parsed["begin_season"], season)
+                self.assertEqual(parsed["begin_episode"], ep)
+                self.assertEqual(parsed["end_episode"], ep_end)
+
 
 if __name__ == "__main__":
     unittest_main = __import__("unittest").main

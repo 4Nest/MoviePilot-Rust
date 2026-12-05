@@ -1,9 +1,12 @@
 use super::parser::{cn_number_to_i64, i64_to_cn_number, is_chinese_char};
 use super::patterns::{LEADING_ZERO_RE, SUBTITLE_EPISODE_RANGE_FIN_RE};
 use super::regex::{Regex, RegexBuilder};
+use crate::filter::redos::has_regex_redos_risk;
 use fancy_regex::Captures;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
+
+const CUSTOM_WORD_BACKTRACK_LIMIT: usize = 10_000;
 
 /// 随解析选项保存整份词表的规则与正则，避免逐条 LRU 淘汰导致循环重编译。
 #[derive(Default)]
@@ -13,7 +16,7 @@ pub(super) struct PreparedWords {
 }
 
 impl PreparedWords {
-    /// 一次解析并编译词表；无效正则也保留结果，后续标题不再重复编译。
+    /// 一次解析并编译词表；无效正则或高危 ReDoS 正则也保留结果，后续标题不再重复编译。
     pub(super) fn new(words: &[String]) -> Self {
         let mut prepared = Self::default();
         for word in words {
@@ -33,10 +36,16 @@ impl PreparedWords {
                 _ => patterns.push(params[0].clone()),
             }
             for pattern in patterns {
-                prepared
-                    .regexes
-                    .entry(pattern.clone())
-                    .or_insert_with(|| Regex::new(&pattern).ok());
+                prepared.regexes.entry(pattern.clone()).or_insert_with(|| {
+                    if has_regex_redos_risk(&pattern) {
+                        None
+                    } else {
+                        RegexBuilder::new(&pattern)
+                            .backtrack_limit(CUSTOM_WORD_BACKTRACK_LIMIT)
+                            .build()
+                            .ok()
+                    }
+                });
             }
             prepared.rules.push((word.clone(), word_type, params));
         }
@@ -49,26 +58,61 @@ impl PreparedWords {
     }
 }
 
-/// 收集集数偏移使用的定位正则与完整匹配正则。
+/// 收集集数偏移使用的定位正则与区间/完整匹配正则。
 fn offset_patterns(front: &str, back: &str) -> Vec<String> {
-    vec![
+    let mut patterns = vec![
         front.to_string(),
         back.to_string(),
         offset_pattern(front, back),
-    ]
+    ];
+    if !front.is_empty() && !back.is_empty() {
+        patterns.push(offset_span_pattern(front, back));
+    }
+    patterns
+}
+
+/// 统一编译与执行阶段的集数偏移非贪婪区间匹配表达式。
+fn offset_span_pattern(front: &str, back: &str) -> String {
+    format!(r"(?:{front})(?P<mid>.*?)(?:{back})")
 }
 
 /// 统一编译与执行阶段的集数偏移匹配表达式。
 fn offset_pattern(front: &str, back: &str) -> String {
     format!(
-        r"(?<={}.*?)[0-9一二三四五六七八九十]+(?=.*?{})",
+        r"(?<={}.*?)[0-9一二三四五六七八九十两兩〇]+(?=.*?{})",
         front, back
     )
 }
 
+static OFFSET_NUM_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[0-9一二三四五六七八九十两兩〇]+").unwrap());
+static NON_EPISODE_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"^(?:[pPiIkK](?![A-Za-z0-9])|fps(?![A-Za-z0-9])|bits?(?![A-Za-z0-9])|hz(?![A-Za-z0-9])|audios?(?![A-Za-z0-9]))",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+static NON_EPISODE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"(?<![A-Za-z0-9])(?:x|h\.?|av|vc-?|mpeg-?|ddp?|dd\+?|ac|aac|dts|flac|opus|lpcm|hevc|avc|truehd)$",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+static EXPLICIT_EPISODE_PREFIX_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"(?:EP?|第|-)\s*$")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
+
+// 副标题跨字段集数偏移排除「期」（防止误改第二期等季号）并支持中文两/兩/〇
 static SUBTITLE_EPISODE_SPAN_RE: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(
-        r"(?<![0-9一二三四五六七八九十百零])([0-9一二三四五六七八九十百零]+)\s*(?:[集话話期幕]?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零]+)\s*)?[集话話期幕](?!\s*[全共](?!\s*[0-9一二三四五六七八九十百零]))",
+        r"(?<![0-9一二三四五六七八九十百零两兩〇])([0-9一二三四五六七八九十百零两兩〇]+)\s*(?:[集话話幕]?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*)?[集话話幕](?!\s*[全共](?!\s*[0-9一二三四五六七八九十百零两兩〇]))",
     )
     .case_insensitive(true)
     .build()
@@ -120,10 +164,16 @@ pub(super) fn prepare_words(
                 }
             }
             "replace" => {
-                let (new_title, replace_state) =
-                    replace_regex(&title, &params[0], &params[1], words);
+                let (new_title, title_state) = replace_regex(&title, &params[0], &params[1], words);
                 title = new_title;
-                state = replace_state;
+                let sub_state = if let Some(sub) = subtitle.as_deref() {
+                    let (new_sub, changed) = replace_regex(sub, &params[0], &params[1], words);
+                    subtitle = Some(new_sub);
+                    changed
+                } else {
+                    false
+                };
+                state = title_state || sub_state;
             }
             "offset" => {
                 let (new_title, new_subtitle, offset_state) = episode_offset_with_subtitle(
@@ -139,9 +189,16 @@ pub(super) fn prepare_words(
                 state = offset_state;
             }
             _ => {
-                let (new_title, replace_state) = replace_regex(&title, &params[0], "", words);
+                let (new_title, title_state) = replace_regex(&title, &params[0], "", words);
                 title = new_title;
-                state = replace_state;
+                let sub_state = if let Some(sub) = subtitle.as_deref() {
+                    let (new_sub, changed) = replace_regex(sub, &params[0], "", words);
+                    subtitle = Some(new_sub);
+                    changed
+                } else {
+                    false
+                };
+                state = title_state || sub_state;
             }
         }
         if state {
@@ -213,7 +270,95 @@ fn replace_regex(
     (result.into_owned(), state)
 }
 
-/// 执行自定义识别词集数偏移。
+/// 判断匹配到的数字是否属于年份、分辨率、编码或声道等技术标记，避免集数偏移误伤。
+fn is_non_episode_number_context(
+    text: &str,
+    start: usize,
+    end: usize,
+    episode_num_str: &str,
+    episode_num_int: i64,
+) -> bool {
+    let before = &text[..start];
+    let after = &text[end..];
+    if NON_EPISODE_SUFFIX_RE.is_match(after) {
+        return true;
+    }
+    if NON_EPISODE_PREFIX_RE.is_match(before) {
+        return true;
+    }
+    if before.ends_with('.')
+        && before[..before.len() - 1]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_digit())
+    {
+        return true;
+    }
+    if after.starts_with('.')
+        && after[1..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+    {
+        return true;
+    }
+    if episode_num_str.chars().all(|ch| ch.is_ascii_digit())
+        && episode_num_str.len() == 4
+        && (1900..=2099).contains(&episode_num_int)
+        && !EXPLICIT_EPISODE_PREFIX_RE.is_match(before)
+    {
+        return true;
+    }
+    false
+}
+
+/// 在给定文本片段中对集数数字做单趟安全偏移，跳过技术标记并拦截非正集号结果。
+fn offset_numbers_in_segment(
+    source_text: &str,
+    segment_start: usize,
+    segment_end: usize,
+    offset: &str,
+    regex: &Regex,
+) -> Option<(String, usize)> {
+    let segment = &source_text[segment_start..segment_end];
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for cap in regex.captures_iter(segment) {
+        let Some(mat) = cap.get(0) else {
+            continue;
+        };
+        let value = mat.as_str();
+        let Some(number) = cn_number_to_i64(value) else {
+            continue;
+        };
+        let abs_start = segment_start + mat.start();
+        let abs_end = segment_start + mat.end();
+        if is_non_episode_number_context(source_text, abs_start, abs_end, value, number) {
+            continue;
+        }
+        let Some(offset_value) = eval_episode_offset(offset, number) else {
+            continue;
+        };
+        if offset_value <= 0 {
+            return None;
+        }
+        replacements.push((
+            mat.start(),
+            mat.end(),
+            format_episode_offset(value, offset_value),
+        ));
+    }
+    if replacements.is_empty() {
+        return Some((segment.to_string(), 0));
+    }
+    let count = replacements.len();
+    let mut replaced = segment.to_string();
+    for (start, end, text) in replacements.into_iter().rev() {
+        replaced.replace_range(start..end, &text);
+    }
+    Some((replaced, count))
+}
+
+/// 执行自定义识别词集数偏移（非贪婪区间单趟替换，跳过年份/分辨率并拦截非正结果）。
 fn episode_offset(
     title: &str,
     front: &str,
@@ -239,30 +384,48 @@ fn episode_offset(
     {
         return (title.to_string(), false);
     }
+
+    if !front.is_empty() && !back.is_empty() {
+        let span_pattern = offset_span_pattern(front, back);
+        let Some(span_re) = words.regex(&span_pattern) else {
+            return (title.to_string(), false);
+        };
+        let matched_spans = span_re
+            .captures_iter(title)
+            .filter_map(|cap| cap.name("mid").map(|m| (m.start(), m.end())))
+            .collect::<Vec<_>>();
+        if matched_spans.is_empty() {
+            return (title.to_string(), false);
+        }
+        let mut pieces = String::with_capacity(title.len());
+        let mut cursor = 0usize;
+        let mut total_count = 0usize;
+        for (mid_start, mid_end) in matched_spans {
+            pieces.push_str(&title[cursor..mid_start]);
+            let Some((replaced_mid, count)) =
+                offset_numbers_in_segment(title, mid_start, mid_end, offset, &OFFSET_NUM_RE)
+            else {
+                return (title.to_string(), false);
+            };
+            pieces.push_str(&replaced_mid);
+            total_count += count;
+            cursor = mid_end;
+        }
+        pieces.push_str(&title[cursor..]);
+        return if total_count > 0 {
+            (pieces, true)
+        } else {
+            (title.to_string(), false)
+        };
+    }
+
     let pattern = offset_pattern(front, back);
     let Some(regex) = words.regex(&pattern) else {
         return (title.to_string(), false);
     };
-    let mut replaced = false;
-    let Ok(result) = regex.inner.try_replacen(title, 0, |cap: &Captures<'_>| {
-        let Some(value) = cap.get(0).map(|item| item.as_str()) else {
-            return String::new();
-        };
-        let Some(number) = cn_number_to_i64(value) else {
-            return value.to_string();
-        };
-        let Some(offset_value) = eval_episode_offset(offset, number) else {
-            return value.to_string();
-        };
-        replaced = true;
-        format_episode_offset(value, offset_value)
-    }) else {
-        return (title.to_string(), false);
-    };
-    if replaced {
-        (result.into_owned(), true)
-    } else {
-        (title.to_string(), false)
+    match offset_numbers_in_segment(title, 0, title.len(), offset, regex) {
+        Some((replaced, count)) if count > 0 => (replaced, true),
+        _ => (title.to_string(), false),
     }
 }
 
@@ -396,6 +559,9 @@ fn episode_offset_subtitle(subtitle: &str, offset: &str) -> (String, bool) {
         let Some(offset_value) = eval_episode_offset(offset, number) else {
             return (subtitle.to_string(), false);
         };
+        if offset_value <= 0 {
+            return (subtitle.to_string(), false);
+        }
         replacements.push((*start, *end, format_episode_offset(value, offset_value)));
     }
     let mut result = subtitle.to_string();
@@ -405,7 +571,7 @@ fn episode_offset_subtitle(subtitle: &str, offset: &str) -> (String, bool) {
     (result, true)
 }
 
-/// 按 Python regex.sub 的反斜杠分组语义展开替换词。
+/// 按 Python regex.sub 的反斜杠分组语义展开替换词（支持 \1 与 \g<1> / \g<name>）。
 fn expand_python_replacement(cap: &Captures<'_>, replacement: &str) -> String {
     let mut result = String::new();
     let mut chars = replacement.chars().peekable();
@@ -425,6 +591,29 @@ fn expand_python_replacement(cap: &Captures<'_>, replacement: &str) -> String {
                 index = index * 10 + peek.to_digit(10).unwrap_or(0) as usize;
             }
             if let Some(group) = cap.get(index) {
+                result.push_str(group.as_str());
+            }
+        } else if next == 'g' && chars.peek() == Some(&'<') {
+            chars.next(); // consume '<'
+            let mut token = String::new();
+            let mut closed = false;
+            for c in chars.by_ref() {
+                if c == '>' {
+                    closed = true;
+                    break;
+                }
+                token.push(c);
+            }
+            if !closed {
+                result.push_str("\\g<");
+                result.push_str(&token);
+            } else if !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(index) = token.parse::<usize>() {
+                    if let Some(group) = cap.get(index) {
+                        result.push_str(group.as_str());
+                    }
+                }
+            } else if let Some(group) = cap.name(&token) {
                 result.push_str(group.as_str());
             }
         } else {
@@ -729,5 +918,94 @@ mod tests {
             prepare_words("Show S02 1080p WEB-DL", Some("某剧 24集全"), &range_words);
         assert_eq!(total_only_sub.as_deref(), Some("某剧 24集全"));
         assert!(total_only_applied.is_empty());
+    }
+
+    /// 验证 P1-14 & P1-9 第 5 条底层：副标题屏蔽词、负偏移防破坏年份/分辨率、\g<N> 替换、区间双端与排除「期」及 ReDoS 拦截。
+    #[test]
+    fn custom_words_handles_subtitle_block_negative_offset_group_ref_and_redos() {
+        // 1. 屏蔽词同时作用于副标题（如 ["全10集"]）
+        let block_words = PreparedWords::new(&["全10集".to_string()]);
+        let (title, sub, applied) = prepare_words(
+            "Show S01 2024 1080p WEB-DL",
+            Some("某剧 第一季 全10集"),
+            &block_words,
+        );
+        assert_eq!(title, "Show S01 2024 1080p WEB-DL");
+        assert_eq!(sub.as_deref(), Some("某剧 第一季 "));
+        assert_eq!(applied, vec!["全10集".to_string()]);
+
+        // 2. 负偏移 EP-10 不破坏年份 2024 / 分辨率 1080p，且非正集号（E01 -> -9）自动中止不产出 E-09
+        let neg_words = PreparedWords::new(&["S01 <> 1080p >> EP-10".to_string()]);
+        let (neg_title, _, neg_applied) =
+            prepare_words("Show S01E01 2024 1080p WEB-DL", None, &neg_words);
+        assert_eq!(neg_title, "Show S01E01 2024 1080p WEB-DL");
+        assert!(neg_applied.is_empty());
+
+        let (pos_title, _, pos_applied) =
+            prepare_words("Show S01E15 2024 1080p WEB-DL", None, &neg_words);
+        assert_eq!(pos_title, "Show S01E5 2024 1080p WEB-DL");
+        assert_eq!(pos_applied.len(), 1);
+
+        // 3. \g<1> / \g<2> 与命名分组替换支持
+        let g_words = PreparedWords::new(&[r"(TestShow) (\d+) => \g<1> S01E\g<2>".to_string()]);
+        let (g_title, _, g_applied) = prepare_words("TestShow 01 1080p", None, &g_words);
+        assert_eq!(g_title, "TestShow S01E01 1080p");
+        assert_eq!(g_applied.len(), 1);
+
+        // 4. 副标题跨字段偏移支持 E01-02、第01-02集，且不误改「第二期」与「不含第9集」
+        let sub_offset_words = PreparedWords::new(&["S02 <> 1080p >> EP+12".to_string()]);
+        let (_, sub_e_range, _) = prepare_words(
+            "Show S02 1080p WEB-DL",
+            Some("某剧 E01-02"),
+            &sub_offset_words,
+        );
+        assert_eq!(sub_e_range.as_deref(), Some("某剧 E13-14"));
+
+        let (_, sub_period, _) = prepare_words(
+            "Show S02 1080p WEB-DL",
+            Some("某番 第二期 第01话 不含第9集"),
+            &sub_offset_words,
+        );
+        assert_eq!(sub_period.as_deref(), Some("某番 第二期 第13话 不含第9集"));
+
+        // 5. ReDoS 高危正则在编译期被拦截跳过，不发生指数回溯
+        let redos_words = PreparedWords::new(&["(a|aa)+$ => X".to_string()]);
+        assert!(redos_words.regex("(a|aa)+$").is_none());
+        let input = format!("{}!", "a".repeat(28));
+        let (safe_title, _, redos_applied) = prepare_words(&input, None, &redos_words);
+        assert_eq!(safe_title, input);
+        assert!(redos_applied.is_empty());
+    }
+
+    /// 复用 filter::redos 后合法正则不被误杀，含可选嵌套量词的 ReDoS 正则被精准拦截。
+    #[test]
+    fn redos_guard_allows_safe_custom_words_and_blocks_optional_nested_repeat() {
+        let words = PreparedWords::new(&[
+            "(?:CHS|CHT)+ => SUB".to_string(),
+            "(?:foo|bar){2} => BAZ".to_string(),
+            r"(\d+){2} => NUM".to_string(),
+            "(a?)+$ => X".to_string(),
+        ]);
+        assert!(words.regex("(?:CHS|CHT)+").is_some());
+        assert!(words.regex("(?:foo|bar){2}").is_some());
+        assert!(words.regex(r"(\d+){2}").is_some());
+        assert!(words.regex("(a?)+$").is_none());
+
+        let (chs_title, _, chs_applied) = prepare_words("Show CHS CHT", None, &words);
+        assert_eq!(chs_title, "Show SUB SUB");
+        assert_eq!(chs_applied, vec!["(?:CHS|CHT)+ => SUB".to_string()]);
+
+        let (foo_title, _, foo_applied) = prepare_words("Show foobar", None, &words);
+        assert_eq!(foo_title, "Show BAZ");
+        assert_eq!(foo_applied, vec!["(?:foo|bar){2} => BAZ".to_string()]);
+
+        let (num_title, _, num_applied) = prepare_words("Show 1234", None, &words);
+        assert_eq!(num_title, "Show NUM");
+        assert_eq!(num_applied, vec![r"(\d+){2} => NUM".to_string()]);
+
+        let bad_input = format!("{}!", "a".repeat(28));
+        let (bad_title, _, bad_applied) = prepare_words(&bad_input, None, &words);
+        assert_eq!(bad_title, bad_input);
+        assert!(bad_applied.is_empty());
     }
 }

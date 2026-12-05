@@ -35,14 +35,27 @@ pub(crate) fn parse_rss_items(xml_text: &str, max_items: usize) -> Result<Vec<Rs
 
                 if let Some(item) = current_item.as_mut() {
                     item_depth += 1;
-                    handle_start_field(&event, local, item, item_depth, &mut current_field)?;
+                    handle_start_field(
+                        &event,
+                        name.as_ref().as_bytes(),
+                        local,
+                        item,
+                        item_depth,
+                        &mut current_field,
+                    )?;
                 }
             }
             Ok(Event::Empty(event)) => {
                 let name = event.name();
                 let local = local_name(name.as_ref().as_bytes());
                 if let Some(item) = current_item.as_mut() {
-                    handle_empty_field(&event, local, item)?;
+                    handle_empty_field(
+                        &event,
+                        name.as_ref().as_bytes(),
+                        local,
+                        item,
+                        item_depth + 1,
+                    )?;
                 }
             }
             Ok(Event::Text(event)) => {
@@ -100,26 +113,40 @@ pub(crate) fn parse_rss_items(xml_text: &str, max_items: usize) -> Result<Vec<Rs
     Ok(results)
 }
 
+/// 判断标签是否属于标准 RSS/Atom/RDF 主命名空间（无前缀或 atom:/rss:/rdf:），排除 media: 等扩展标签抢占。
+fn is_primary_feed_tag(raw_name: &[u8]) -> bool {
+    let Some(colon_pos) = raw_name.iter().position(|byte| *byte == b':') else {
+        return true;
+    };
+    let prefix = &raw_name[..colon_pos];
+    prefix.eq_ignore_ascii_case(b"atom")
+        || prefix.eq_ignore_ascii_case(b"rss")
+        || prefix.eq_ignore_ascii_case(b"rdf")
+}
+
 /// 处理开始标签，记录当前需要采集文本的字段和链接属性。
 fn handle_start_field(
     event: &BytesStart<'_>,
+    raw_name: &[u8],
     local: &[u8],
     item: &mut RssItem,
     depth: usize,
     current_field: &mut Option<(TextField, usize)>,
 ) -> Result<(), RssError> {
-    if local.eq_ignore_ascii_case(b"enclosure") {
-        fill_enclosure(event, item)?;
-        return Ok(());
-    }
+    if depth == 2 && is_primary_feed_tag(raw_name) {
+        if local.eq_ignore_ascii_case(b"enclosure") {
+            fill_enclosure(event, item)?;
+            return Ok(());
+        }
 
-    if local.eq_ignore_ascii_case(b"link") && fill_atom_link(event, item)? {
-        // Atom link 的地址在 href 属性中，不再采集标签文本。
-        return Ok(());
+        if local.eq_ignore_ascii_case(b"link") && fill_atom_link(event, item)? {
+            // Atom link 的地址在 href 属性中，不再采集标签文本。
+            return Ok(());
+        }
     }
 
     if current_field.is_none() {
-        if let Some(field) = pick_text_field(local, item) {
+        if let Some(field) = pick_text_field(raw_name, local, depth, item) {
             *current_field = Some((field, depth));
         }
     }
@@ -129,9 +156,14 @@ fn handle_start_field(
 /// 处理空标签，覆盖 Atom 的 link href 和 RSS 的 enclosure。
 fn handle_empty_field(
     event: &BytesStart<'_>,
+    raw_name: &[u8],
     local: &[u8],
     item: &mut RssItem,
+    depth: usize,
 ) -> Result<(), RssError> {
+    if depth != 2 || !is_primary_feed_tag(raw_name) {
+        return Ok(());
+    }
     if local.eq_ignore_ascii_case(b"enclosure") {
         fill_enclosure(event, item)?;
     } else if local.eq_ignore_ascii_case(b"link") {
@@ -140,8 +172,19 @@ fn handle_empty_field(
     Ok(())
 }
 
-/// 根据标签名和已采集状态选择当前文本字段。
-fn pick_text_field(local: &[u8], item: &RssItem) -> Option<TextField> {
+/// 根据标签名、层级深度与命名空间选择当前文本字段，防止 `<source><title>` / `<media:title>` 抢占主标题。
+fn pick_text_field(
+    raw_name: &[u8],
+    local: &[u8],
+    depth: usize,
+    item: &RssItem,
+) -> Option<TextField> {
+    if local.eq_ignore_ascii_case(b"creator") && item.nickname.is_empty() {
+        return Some(TextField::Nickname);
+    }
+    if depth != 2 || !is_primary_feed_tag(raw_name) {
+        return None;
+    }
     if local.eq_ignore_ascii_case(b"title") && item.title.is_empty() {
         return Some(TextField::Title);
     }
@@ -160,9 +203,6 @@ fn pick_text_field(local: &[u8], item: &RssItem) -> Option<TextField> {
     {
         return Some(TextField::Pubdate);
     }
-    if local.eq_ignore_ascii_case(b"creator") && item.nickname.is_empty() {
-        return Some(TextField::Nickname);
-    }
     None
 }
 
@@ -180,7 +220,7 @@ fn append_text_field(item: &mut RssItem, field: TextField, text: &str) {
     }
 }
 
-/// 解析 XML 通用实体，保留未识别实体的原始文本以便 Python 兜底时可复查。
+/// 解析 XML 通用实体与常见 HTML 命名实体，确保与 Python RSS 路径输出一致。
 fn resolve_general_ref(event: &BytesRef<'_>) -> Result<String, RssError> {
     if let Some(value) = event.resolve_char_ref().map_err(RssError::from_display)? {
         return Ok(value.to_string());
@@ -191,9 +231,58 @@ fn resolve_general_ref(event: &BytesRef<'_>) -> Result<String, RssError> {
         "gt" => ">".to_string(),
         "apos" => "'".to_string(),
         "quot" => "\"".to_string(),
+        "nbsp" => "\u{00A0}".to_string(),
+        "mdash" => "\u{2014}".to_string(),
+        "ndash" => "\u{2013}".to_string(),
+        "hellip" => "\u{2026}".to_string(),
+        "copy" => "\u{00A9}".to_string(),
+        "reg" => "\u{00AE}".to_string(),
+        "trade" => "\u{2122}".to_string(),
+        "lsquo" => "\u{2018}".to_string(),
+        "rsquo" => "\u{2019}".to_string(),
+        "ldquo" => "\u{201C}".to_string(),
+        "rdquo" => "\u{201D}".to_string(),
+        "bull" => "\u{2022}".to_string(),
+        "middot" => "\u{00B7}".to_string(),
+        "times" => "\u{00D7}".to_string(),
+        "divide" => "\u{00F7}".to_string(),
+        "deg" => "\u{00B0}".to_string(),
+        "plusmn" => "\u{00B1}".to_string(),
+        "laquo" => "\u{00AB}".to_string(),
+        "raquo" => "\u{00BB}".to_string(),
+        "euro" => "\u{20AC}".to_string(),
+        "pound" => "\u{00A3}".to_string(),
+        "yen" => "\u{00A5}".to_string(),
+        "cent" => "\u{00A2}".to_string(),
+        "sect" => "\u{00A7}".to_string(),
+        "para" => "\u{00B6}".to_string(),
+        "ensp" => "\u{2002}".to_string(),
+        "emsp" => "\u{2003}".to_string(),
+        "thinsp" => "\u{2009}".to_string(),
+        "larr" => "\u{2190}".to_string(),
+        "rarr" => "\u{2192}".to_string(),
+        "uarr" => "\u{2191}".to_string(),
+        "darr" => "\u{2193}".to_string(),
         other => format!("&{other};"),
     };
     Ok(resolved)
+}
+
+/// 解析 RSS enclosure length 字段，兼容千分位逗号、浮点数并将非法或负值钳制为 0。
+fn parse_rss_non_negative_size(raw: &str) -> i64 {
+    let cleaned = raw.trim().replace([',', ' '], "");
+    if cleaned.is_empty() {
+        return 0;
+    }
+    if let Ok(value) = cleaned.parse::<i64>() {
+        return value.max(0);
+    }
+    if let Ok(value) = cleaned.parse::<f64>() {
+        if value.is_finite() && value > 0.0 {
+            return value as i64;
+        }
+    }
+    0
 }
 
 /// 从 enclosure 标签读取下载链接和大小。
@@ -214,7 +303,7 @@ fn fill_enclosure_from_attr(
         item.enclosure = url;
     }
     if let Some(length) = attr_value(event, b"length")? {
-        item.size = length.trim().parse::<i64>().unwrap_or(0);
+        item.size = parse_rss_non_negative_size(&length);
     }
     Ok(())
 }
@@ -419,5 +508,35 @@ mod tests {
         assert_eq!(items[0].link, "");
         assert_eq!(items[0].enclosure, "https://example.com/download/4.torrent");
         assert_eq!(items[0].size, 5);
+    }
+
+    /// 验证嵌套 source/media 标题不抢占主标题、逗号/浮点 length 兼容及 HTML 命名实体解码。
+    #[test]
+    fn ignores_nested_and_media_titles_parses_formatted_length_and_html_entities() {
+        let xml = r#"
+        <rss xmlns:media="http://search.yahoo.com/mrss/">
+          <channel>
+            <item>
+              <source><title>Source Title</title></source>
+              <media:title>Media Title</media:title>
+              <title>Main &mdash; Title&nbsp;2026</title>
+              <description>Hello <b>World</b></description>
+              <link>https://example.com/1</link>
+              <enclosure url="https://example.com/1.torrent" length="1,234,567" />
+            </item>
+            <item>
+              <title>Float Size</title>
+              <link>https://example.com/2</link>
+              <enclosure url="https://example.com/2.torrent" length="2048.0" />
+            </item>
+          </channel>
+        </rss>
+        "#;
+        let items = parse_rss_items(xml, 10).expect("valid rss");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Main \u{2014} Title\u{00A0}2026");
+        assert_eq!(items[0].description, "Hello World");
+        assert_eq!(items[0].size, 1_234_567);
+        assert_eq!(items[1].size, 2048);
     }
 }

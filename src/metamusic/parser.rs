@@ -91,18 +91,58 @@ fn apply_audio_quality(value: &str, result: &mut MusicMetaResult) {
         linear_captures_group(&AUDIO_FORMAT_RE, value, "format").and_then(normalize_audio_format);
     result.bit_depth = linear_captures_group(&BIT_DEPTH_RE, value, "value")
         .and_then(|item| item.parse::<i64>().ok());
-    result.sample_rate = linear_captures_group(&SAMPLE_RATE_RE, value, "value")
-        .and_then(|item| item.parse::<f64>().ok())
-        .map(|item| (item * 1000.0) as i64);
-    result.bitrate = linear_captures_group(&BITRATE_RE, value, "value")
-        .and_then(|item| item.parse::<i64>().ok())
-        .map(|item| item * 1000);
     let explicit_lossless = if LOSSLESS_RE.is_match(value) || HIRES_RE.is_match(value) {
         Some(true)
     } else {
         None
     };
     result.audio_lossless = infer_audio_lossless(result.audio_format.as_deref(), explicit_lossless);
+
+    let is_lossy_without_bit_depth =
+        result.audio_lossless == Some(false) && result.bit_depth.is_none();
+    for captures in SAMPLE_RATE_RE.captures_iter(value) {
+        let Some(raw_val) = captures.name("value").map(|m| m.as_str()) else {
+            continue;
+        };
+        let unit = captures
+            .name("unit")
+            .map(|m| m.as_str().to_ascii_lowercase())
+            .unwrap_or_default();
+        // 有损格式（如 MP3 192k）未显式写 kHz 时，裸 k 属于码率而非采样率
+        if is_lossy_without_bit_depth && unit == "k" {
+            continue;
+        }
+        if let Ok(parsed) = raw_val.parse::<f64>() {
+            result.sample_rate = Some((parsed * 1000.0).round() as i64);
+            break;
+        }
+    }
+
+    for captures in BITRATE_RE.captures_iter(value) {
+        let Some(raw_val) = captures.name("value").map(|m| m.as_str()) else {
+            continue;
+        };
+        let Ok(parsed) = raw_val.parse::<i64>() else {
+            continue;
+        };
+        let unit = captures
+            .name("unit")
+            .map(|m| m.as_str().to_ascii_lowercase())
+            .unwrap_or_default();
+        let explicit_bitrate_unit = unit != "k";
+        if !explicit_bitrate_unit {
+            // 裸 k（如 96k/48k/192k/44.1k）在无损或已命中采样率语境下属于采样率简写，不得误判为有损码率
+            let matches_sample_rate = result.sample_rate == Some(parsed * 1000);
+            let is_lossless_context =
+                result.audio_lossless == Some(true) || result.bit_depth.is_some();
+            if matches_sample_rate && (is_lossless_context || result.audio_lossless != Some(false))
+            {
+                continue;
+            }
+        }
+        result.bitrate = Some(parsed * 1000);
+        break;
+    }
 }
 
 /// 将音频格式别名归一为后端使用的固定值。
@@ -1428,5 +1468,34 @@ mod tests {
             Some("等得到 (电影《如影随心》主题曲 独唱版)")
         );
         assert_eq!(commented.year, Some(2019));
+    }
+
+    /// 验证简写采样率（96k/48k/192k/44.1k）不被误判为有损码率且从曲名干净剥离。
+    #[test]
+    fn shorthand_sample_rates_do_not_pollute_bitrate_or_title() {
+        let jay = parse_music_title("周杰伦 - 晴天 24bit/96k FLAC", Vec::new(), None);
+        assert_eq!(jay.artists, ["周杰伦"]);
+        assert_eq!(jay.title.as_deref(), Some("晴天"));
+        assert_eq!(jay.audio_format.as_deref(), Some("FLAC"));
+        assert_eq!(jay.bit_depth, Some(24));
+        assert_eq!(jay.sample_rate, Some(96_000));
+        assert_eq!(jay.bitrate, None);
+
+        let track = parse_music_title("Artist - Track 44.1k FLAC", Vec::new(), None);
+        assert_eq!(track.artists, ["Artist"]);
+        assert_eq!(track.title.as_deref(), Some("Track"));
+        assert_eq!(track.sample_rate, Some(44_100));
+        assert_eq!(track.bitrate, None);
+
+        let hires = parse_music_title("Artist - Song 192k FLAC", Vec::new(), None);
+        assert_eq!(hires.title.as_deref(), Some("Song"));
+        assert_eq!(hires.sample_rate, Some(192_000));
+        assert_eq!(hires.bitrate, None);
+
+        let mp3 = parse_music_title("Artist - Song 320k MP3", Vec::new(), None);
+        assert_eq!(mp3.audio_format.as_deref(), Some("MP3"));
+        assert_eq!(mp3.audio_lossless, Some(false));
+        assert_eq!(mp3.bitrate, Some(320_000));
+        assert_eq!(mp3.sample_rate, None);
     }
 }

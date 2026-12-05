@@ -1,5 +1,5 @@
-use super::error::IndexerResult;
-use super::model::{CategoryMap, FieldSpec, OutputValue, ParsedRow, TextFilter};
+use super::error::{IndexerError, IndexerResult};
+use super::model::{CategoryMap, CompiledRegex, FieldSpec, OutputValue, ParsedRow, TextFilter};
 use super::selector::{
     parse_selector_plan, pick_indexed_item, query_all_values, safe_query, select_site_elements,
     selector_exists_with_plan, QuerySpec, SelectorPlan,
@@ -355,6 +355,9 @@ fn eval_field_by_name(
 }
 
 /// 执行单个字段配置，统一处理 selector/text/default/filter 的组合语义。
+///
+/// 仅对站点配置显式声明的 `text` 模板执行 MiniJinja 渲染；严禁对 HTML 抓取到的
+/// 种子标题/副标题文本做二次模板渲染，防止 `{{...}}` / `{%...%}` 被篡改或抛错清空。
 fn eval_field(
     row: ElementRef<'_>,
     field_map: &HashMap<&str, &FieldSpec>,
@@ -370,13 +373,6 @@ fn eval_field(
         safe_query(row, spec.query.as_ref())
     };
 
-    if let Some(current) = value.as_deref() {
-        if contains_jinja_syntax(current) {
-            value = Some(render_embedded_value(
-                row, field_map, &spec.name, current, cache, resolving,
-            )?);
-        }
-    }
     if !spec.filters.is_empty() {
         value = apply_text_filters(value.unwrap_or_default(), &spec.filters)?;
     }
@@ -398,27 +394,6 @@ fn render_field_template(
 ) -> IndexerResult<String> {
     let mut values = BTreeMap::new();
     for key in extract_template_field_names(template) {
-        let value = eval_field_by_name(row, field_map, &key, cache, resolving)?.unwrap_or_default();
-        values.insert(key, value);
-    }
-    Ok(render_jinja_template(template, &values).unwrap_or_default())
-}
-
-/// 渲染字段值中残留的 Jinja 模板，兼容少数站点把模板写进 title 属性的情况。
-fn render_embedded_value(
-    row: ElementRef<'_>,
-    field_map: &HashMap<&str, &FieldSpec>,
-    current_name: &str,
-    template: &str,
-    cache: &mut BTreeMap<String, String>,
-    resolving: &mut HashSet<String>,
-) -> IndexerResult<String> {
-    let mut values = BTreeMap::new();
-    for key in extract_template_field_names(template) {
-        if key == current_name {
-            values.insert(key, String::new());
-            continue;
-        }
         let value = eval_field_by_name(row, field_map, &key, cache, resolving)?.unwrap_or_default();
         values.insert(key, value);
     }
@@ -521,7 +496,7 @@ fn map_category_value(value: &str, category: Option<&CategoryMap>) -> &'static s
     "未知"
 }
 
-/// 解析整数类统计字段，兼容 "12/34" 和千分位逗号。
+/// 解析整数类统计字段，兼容 "12/34" 和千分位逗号，负数或非数字归 0。
 fn parse_peer_count(value: &str) -> i64 {
     value
         .split('/')
@@ -531,6 +506,7 @@ fn parse_peer_count(value: &str) -> i64 {
         .trim()
         .parse::<i64>()
         .unwrap_or(0)
+        .max(0)
 }
 
 /// 解析发布时间字段，并在 date 模板产出相对时间时使用 date_added 保持可排序时间。
@@ -708,16 +684,27 @@ fn apply_text_filters(
             break;
         }
         match filter {
-            TextFilter::ReSearch {
-                pattern,
-                group_index,
-            } => {
-                let Ok(regex) = Regex::new(pattern) else {
+            TextFilter::ReSearch { regex, group_index } => {
+                let Ok(group_idx) = usize::try_from(*group_index) else {
                     continue;
                 };
-                if let Some(captures) = regex.captures(&current) {
-                    if let Some(value) = captures.get(*group_index as usize) {
-                        current = value.as_str().to_string();
+                match regex {
+                    CompiledRegex::Standard(regex) => {
+                        if let Some(captures) = regex.captures(&current) {
+                            if let Some(value) = captures.get(group_idx) {
+                                current = value.as_str().to_string();
+                            }
+                        }
+                    }
+                    CompiledRegex::Fancy(fancy) => {
+                        let captures = fancy
+                            .captures(&current)
+                            .map_err(|err| IndexerError(format!("re_search 执行失败: {err}")))?;
+                        if let Some(captures) = captures {
+                            if let Some(value) = captures.get(group_idx) {
+                                current = value.as_str().to_string();
+                            }
+                        }
                     }
                 }
             }
@@ -852,15 +839,15 @@ fn parse_filesize_text(text: &str) -> i64 {
     let Ok(mut size) = size_text.parse::<f64>() else {
         return 0;
     };
-    if normalized.contains("PB") || normalized.contains("PIB") {
+    if normalized.contains("PB") || normalized.contains("PIB") || normalized.ends_with('P') {
         size *= 1024_f64.powi(5);
-    } else if normalized.contains("TB") || normalized.contains("TIB") {
+    } else if normalized.contains("TB") || normalized.contains("TIB") || normalized.ends_with('T') {
         size *= 1024_f64.powi(4);
-    } else if normalized.contains("GB") || normalized.contains("GIB") {
+    } else if normalized.contains("GB") || normalized.contains("GIB") || normalized.ends_with('G') {
         size *= 1024_f64.powi(3);
-    } else if normalized.contains("MB") || normalized.contains("MIB") {
+    } else if normalized.contains("MB") || normalized.contains("MIB") || normalized.ends_with('M') {
         size *= 1024_f64.powi(2);
-    } else if normalized.contains("KB") || normalized.contains("KIB") {
+    } else if normalized.contains("KB") || normalized.contains("KIB") || normalized.ends_with('K') {
         size *= 1024_f64;
     }
     size.round() as i64
@@ -899,11 +886,6 @@ fn render_jinja_template(template: &str, fields: &BTreeMap<String, String>) -> O
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Chainable);
     env.render_str(template, context! { fields => fields }).ok()
-}
-
-/// 判断文本是否包含 Jinja 语法标记，作为字段内嵌模板的低成本预筛选。
-fn contains_jinja_syntax(value: &str) -> bool {
-    value.contains("{{") || value.contains("{%") || value.contains("{#")
 }
 
 /// 读取 URL 查询参数中的第一个值。
@@ -1016,5 +998,157 @@ mod tests {
         let category = CategoryMap::new(vec!["1".to_string()], vec!["1".to_string()], Vec::new());
 
         assert_eq!(map_category_value("1", Some(&category)), "未知");
+    }
+
+    /// 验证无 B 简写文件大小单位与常规单位一致解析。
+    #[test]
+    fn parses_short_filesize_units_without_b() {
+        assert_eq!(parse_filesize_text("1.5 G"), 1_610_612_736);
+        assert_eq!(parse_filesize_text("512 M"), 536_870_912);
+        assert_eq!(parse_filesize_text("100 K"), 102_400);
+        assert_eq!(parse_filesize_text("2 T"), 2_199_023_255_552);
+    }
+
+    /// 验证抓回的种子标题/副标题含 Jinja 语法时原样保留，严禁二次渲染篡改或清空。
+    #[test]
+    fn does_not_render_jinja_in_scraped_title_or_description() {
+        use super::{parse_indexer_torrents, FieldSpec, OutputValue};
+        use crate::indexer::selector::QuerySpec;
+
+        let html = r#"
+        <table>
+          <tr class="row">
+            <td class="t">Movie {{2024}} 1080p</td>
+            <td class="d">Sub {{ foo }} bar</td>
+          </tr>
+          <tr class="row">
+            <td class="t">Movie {{ Unclosed 1080p</td>
+            <td class="d">Movie {% if %} 1080p</td>
+          </tr>
+        </table>
+        "#;
+        let fields = vec![
+            FieldSpec::new(
+                "title".to_string(),
+                None,
+                None,
+                Vec::new(),
+                QuerySpec::compile("td.t".to_string(), None, Vec::new(), None, None),
+                Vec::new(),
+            ),
+            FieldSpec::new(
+                "description".to_string(),
+                None,
+                None,
+                Vec::new(),
+                QuerySpec::compile("td.d".to_string(), None, Vec::new(), None, None),
+                Vec::new(),
+            ),
+        ];
+        let rows =
+            parse_indexer_torrents(html, "https://example.com/", "tr.row", &fields, None, 10)
+                .expect("should parse")
+                .expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert!(
+            matches!(rows[0].get("title"), Some(OutputValue::String(s)) if s == "Movie {{2024}} 1080p")
+        );
+        assert!(
+            matches!(rows[0].get("description"), Some(OutputValue::String(s)) if s == "Sub {{ foo }} bar")
+        );
+        assert!(
+            matches!(rows[1].get("title"), Some(OutputValue::String(s)) if s == "Movie {{ Unclosed 1080p")
+        );
+        assert!(
+            matches!(rows[1].get("description"), Some(OutputValue::String(s)) if s == "Movie {% if %} 1080p")
+        );
+    }
+
+    /// 验证 :has() > 直接子选择器、contents 行索引、lookaround re_search 与负数做种归 0。
+    #[test]
+    fn direct_child_has_contents_lookaround_and_negative_peers() {
+        use super::{parse_indexer_torrents, parse_peer_count, FieldSpec, OutputValue};
+        use crate::indexer::selector::QuerySpec;
+
+        let html = r#"
+        <div class="box">
+          <span class="flag"></span>
+          <div class="nested"><p>WRONG_NESTED</p></div>
+          <p>RIGHT_DIRECT</p>
+          <div class="multi">Line0<br/>Line1<br/>Line2</div>
+          <a class="link" href="details.php?id=12345">go</a>
+        </div>
+        "#;
+        let fields = vec![
+            FieldSpec::new(
+                "title".to_string(),
+                None,
+                None,
+                Vec::new(),
+                QuerySpec::compile(
+                    "div.box:has(span.flag) > p".to_string(),
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                ),
+                Vec::new(),
+            ),
+            FieldSpec::new(
+                "description".to_string(),
+                None,
+                None,
+                Vec::new(),
+                QuerySpec::compile("div.multi".to_string(), None, Vec::new(), Some(1), None),
+                Vec::new(),
+            ),
+            FieldSpec::new(
+                "imdbid".to_string(),
+                None,
+                None,
+                vec![TextFilter::re_search(r"(?<=id=)\d+", 0).expect("valid lookbehind regex")],
+                QuerySpec::compile(
+                    "a.link".to_string(),
+                    Some("href".to_string()),
+                    Vec::new(),
+                    None,
+                    None,
+                ),
+                Vec::new(),
+            ),
+        ];
+        let rows = parse_indexer_torrents(html, "https://example.com/", "body", &fields, None, 10)
+            .expect("should parse")
+            .expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert!(
+            matches!(rows[0].get("title"), Some(OutputValue::String(s)) if s == "RIGHT_DIRECT")
+        );
+        assert!(matches!(rows[0].get("description"), Some(OutputValue::String(s)) if s == "Line1"));
+        assert!(matches!(rows[0].get("imdbid"), Some(OutputValue::String(s)) if s == "12345"));
+        assert_eq!(parse_peer_count("-5"), 0);
+        assert_eq!(parse_peer_count("1,234 / 56"), 1234);
+    }
+
+    /// 验证预编译 `TextFilter::ReSearch` 兼容普通与 lookaround 正则，并受 backtrack_limit 保护。
+    #[test]
+    fn precompiled_re_search_supports_standard_and_enforces_backtrack_limit() {
+        use super::apply_text_filters;
+
+        assert!(TextFilter::re_search("[unclosed", 0).is_none());
+
+        let std_filter = TextFilter::re_search(r"tt(\d+)", 1).expect("standard regex");
+        assert_eq!(
+            apply_text_filters(
+                "https://www.imdb.com/title/tt7654321/".to_string(),
+                &[std_filter]
+            )
+            .expect("should match"),
+            Some("7654321".to_string())
+        );
+
+        let fancy_redos = TextFilter::re_search(r"(a+)+\1b", 0).expect("fancy regex");
+        let evil = format!("{}c", "a".repeat(32));
+        assert!(apply_text_filters(evil, &[fancy_redos]).is_err());
     }
 }

@@ -190,3 +190,34 @@ class FilterPublicEntryTest(TestCase):
         )
 
         self.assertEqual(result, [(0, 100)])
+
+    def test_filter_torrents_tmdb_ignores_empty_list_and_falsy_bool(self):
+        """TMDB 属性为空列表或 False 时必须返回未命中，对齐 Python `if not info_value` 语义。"""
+        torrent = _torrent(title="Movie 2024 1080p WEB-DL")
+
+        empty_list_res = moviepilot_rust.filter_torrents_fast(
+            [{"name": "g", "rule_string": "EMPTYLIST"}],
+            [torrent],
+            {"EMPTYLIST": {"tmdb": {"origin_country": "[]"}}},
+            _media(origin_country=[]),
+        )
+        self.assertEqual(empty_list_res, [])
+
+        falsy_bool_res = moviepilot_rust.filter_torrents_fast(
+            [{"name": "g", "rule_string": "ADULTFALSE"}],
+            [torrent],
+            {"ADULTFALSE": {"tmdb": {"adult": "false"}}},
+            _media(adult=False),
+        )
+        self.assertEqual(falsy_bool_res, [])
+
+        truthy_res = moviepilot_rust.filter_torrents_fast(
+            [{"name": "g", "rule_string": "ADULTTRUE & COUNTRY"}],
+            [torrent],
+            {
+                "ADULTTRUE": {"tmdb": {"adult": "true"}},
+                "COUNTRY": {"tmdb": {"origin_country": "US,JP"}},
+            },
+            _media(adult=True, origin_country=["US"]),
+        )
+        self.assertEqual(truthy_res, [(0, 100)])

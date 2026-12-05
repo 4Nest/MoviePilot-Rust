@@ -18,7 +18,7 @@ def test_extension_is_available() -> None:
 def test_revision_constants_match_neo_contract() -> None:
     """NEO 专有修订常量必须保持稳定并随本次识别升级递增。"""
     assert moviepilot_rust.ANIME_EPISODE_REVISION == 1
-    assert moviepilot_rust.BT_PT_RECOGNITION_REVISION == 5
+    assert moviepilot_rust.BT_PT_RECOGNITION_REVISION == 6
 
 
 @pytest.mark.skipif(

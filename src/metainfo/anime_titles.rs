@@ -41,7 +41,7 @@ static EPISODE: Lazy<Regex> = Lazy::new(|| {
 });
 static SEASON: Lazy<Regex> = Lazy::new(|| {
     Regex::new(concat!(
-        r"(?i)第\s*([0-9一二三四五六七八九十百零]+)\s*[季期]|",
+        r"(?i)第\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*[季期]|",
         r"(?:\bSeason\s*|\bS)(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)(?:\s+Season\b|$)"
     ))
     .unwrap()
@@ -99,10 +99,42 @@ pub(super) fn restore_explicit_episode(meta: &mut MetaResult, title: &str) {
     if end_season.is_some_and(|end| end != season) {
         return;
     }
-    // 连写 E01E02、逗号列表等不是主编号加注释，也交给原有逻辑处理。
+    // 小数集（如 S01E13.5.1080p）不可被截断冒充正片整数集；但 5.1/7.1/2.0 声道（.5.1）仍属正片集号。
     let tail = &title[cap.get(0).unwrap().end()..];
+    if let Some(after_dot) = tail.strip_prefix('.') {
+        let dec_len = after_dot
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if (1..=2).contains(&dec_len) && !after_dot.starts_with('0') {
+            let after_dec = &after_dot[dec_len..];
+            let is_audio_channel = after_dec.starts_with('.')
+                && after_dec[1..].starts_with(['0', '1'])
+                && !after_dec[2..].starts_with(|ch: char| ch.is_ascii_digit());
+            let valid_dec_boundary = after_dec.is_empty()
+                || after_dec.starts_with([' ', '.', '_', '-', ']', '】', ')', '）']);
+            if !is_audio_channel && valid_dec_boundary {
+                meta.begin_season = Some(season);
+                meta.end_season = None;
+                meta.total_season = 1;
+                meta.media_type = "电视剧".to_string();
+                return;
+            }
+        }
+    }
+    // 连写 E01E02、逗号列表或紧随的同季多集（如 S01E01.S01E02）不是主编号加注释，也交给原有逻辑处理。
     if tail.starts_with(['E', 'e', ',']) {
         return;
+    }
+    if let Some(next_cap) = tail
+        .strip_prefix(['.', ' ', '_'])
+        .and_then(|rest| EXPLICIT_EPISODE.captures(rest))
+        .filter(|next_cap| next_cap.get(0).is_some_and(|m| m.start() == 0))
+    {
+        let next_season = next_cap[1].parse::<i64>().unwrap_or_default();
+        if next_season == season {
+            return;
+        }
     }
     meta.begin_season = Some(season);
     meta.end_season = None;

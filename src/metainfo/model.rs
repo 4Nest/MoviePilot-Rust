@@ -91,4 +91,6 @@ pub(super) struct VideoState {
     pub(super) last_token_type: String,
     pub(super) continue_flag: bool,
     pub(super) unknown_name_str: String,
+    /// 当前起始集号是否仅由 2-3 位裸数字启发式猜测得出，供后续完整显式季集覆盖。
+    pub(super) bare_digit_episode: bool,
 }

@@ -70,6 +70,12 @@ impl RegexBuilder {
         self
     }
 
+    /// 设置回溯步数上限，防止用户自定义正则在极端输入下长时间回溯。
+    pub(super) fn backtrack_limit(&mut self, limit: usize) -> &mut Self {
+        self.inner.backtrack_limit(limit);
+        self
+    }
+
     /// 构造可缓存复用的正则对象。
     pub(super) fn build(&self) -> fancy_regex::Result<Regex> {
         self.inner.build().map(|inner| Regex { inner })

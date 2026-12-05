@@ -1,15 +1,17 @@
 use super::expression::{parse_filter_rule, FilterError, FilterResult, RuleExpr};
 use super::model::{FilterGroup, MediaSnapshot, RuleMatcher, RuleSpec, TorrentSnapshot};
+use super::redos::has_regex_redos_risk;
 use crate::metainfo::{build_meta_info, ParseOptions};
 use crate::support::cache::BoundedCache;
-use fancy_regex::Regex as FancyRegex;
+use fancy_regex::{Regex as FancyRegex, RegexBuilder as FancyRegexBuilder};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-static REGEX_CACHE: Lazy<Mutex<BoundedCache<String, FancyRegex>>> =
+static REGEX_CACHE: Lazy<Mutex<BoundedCache<String, Option<FancyRegex>>>> =
     Lazy::new(|| Mutex::new(BoundedCache::new(256)));
 const SIZE_UNIT: f64 = 1024.0 * 1024.0;
+const REGEX_BACKTRACK_LIMIT: usize = 10_000;
 
 type FilterOutput = (Vec<(usize, i64)>, Vec<String>);
 
@@ -27,6 +29,7 @@ struct FilterTrace {
 enum TraceEvent {
     RuleMissing { rule_name: String },
     TmdbMatched { rule_name: String },
+    TmdbMismatch { rule_name: String },
     IncludeMissing { includes: Vec<String> },
     ExcludeMatched { exclude: String },
     SizeMismatch { size_range: String },
@@ -48,7 +51,12 @@ pub(crate) fn filter_torrents(
     collect_trace: bool,
 ) -> FilterResult<FilterOutput> {
     if groups.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        let kept = torrents
+            .iter()
+            .enumerate()
+            .map(|(index, torrent)| (index, torrent.pri_order))
+            .collect();
+        return Ok((kept, Vec::new()));
     }
     let mut results = Vec::new();
     let mut traces = Vec::new();
@@ -86,6 +94,12 @@ impl FilterTrace {
             TraceEvent::TmdbMatched { rule_name } => {
                 format!(
                     "种子 {} - {} 符合 {} 的TMDB规则，匹配成功",
+                    torrent.site_name, torrent.title, rule_name
+                )
+            }
+            TraceEvent::TmdbMismatch { rule_name } => {
+                format!(
+                    "种子 {} - {} 未通过 {}：tmdb_mismatch",
                     torrent.site_name, torrent.title, rule_name
                 )
             }
@@ -177,11 +191,11 @@ fn match_torrent(
     episode_count_cache: &mut HashMap<String, i64>,
     mut trace: Option<&mut FilterTrace>,
 ) -> FilterResult<Option<i64>> {
-    let mut last_priority = None;
+    let mut combined_rank: i64 = 0;
     for group in groups {
-        let mut priority = 100i64;
-        let mut matched_priority = None;
-        for level in &group.levels {
+        let level_count = group.levels.len().max(1) as i64;
+        let mut matched_rank = None;
+        for (idx, level) in group.levels.iter().enumerate() {
             let expr = parse_cached_expr(level, parsed_rule_cache)?;
             if match_group(
                 torrent,
@@ -192,16 +206,27 @@ fn match_torrent(
                 episode_count_cache,
                 trace.as_deref_mut(),
             )? {
-                matched_priority = Some(priority);
+                let rank = idx as i64;
+                let level_priority = 100i64 - rank;
+                matched_rank = Some(rank);
                 if let Some(trace) = trace.as_deref_mut() {
-                    trace.push(torrent, TraceEvent::PriorityMatched { priority });
+                    trace.push(
+                        torrent,
+                        TraceEvent::PriorityMatched {
+                            priority: level_priority,
+                        },
+                    );
                 }
                 break;
             }
-            priority -= 1;
         }
-        match matched_priority {
-            Some(priority) => last_priority = Some(priority),
+        match matched_rank {
+            Some(rank) => {
+                combined_rank = combined_rank
+                    .saturating_mul(level_count)
+                    .saturating_add(rank)
+                    .min(1_000_000_000);
+            }
             None => {
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.push(
@@ -215,7 +240,7 @@ fn match_torrent(
             }
         }
     }
-    Ok(last_priority)
+    Ok(Some(100i64 - combined_rank))
 }
 
 /// 延迟解析并缓存优先级层级表达式，保持命中高优先级后不解析低层级的语义。
@@ -327,7 +352,8 @@ fn match_rule(
         }
         return Ok(false);
     };
-    if match_tmdb_rule(rule, media) {
+    let has_tmdb_condition = rule.tmdb.values().any(|value| !value.trim().is_empty());
+    if has_tmdb_condition && match_tmdb_rule(rule, media) {
         if let Some(trace) = trace.as_mut() {
             trace.push(
                 torrent,
@@ -338,12 +364,29 @@ fn match_rule(
         }
         return Ok(true);
     }
+    let has_other_conditions = !rule.includes.is_empty()
+        || !rule.excludes.is_empty()
+        || rule.size_range.is_some()
+        || rule.seeders.is_some_and(|v| v > 0)
+        || rule.download_factor.is_some()
+        || rule.publish_time.is_some();
+    if has_tmdb_condition && !has_other_conditions {
+        if let Some(trace) = trace.as_mut() {
+            trace.push(
+                torrent,
+                TraceEvent::TmdbMismatch {
+                    rule_name: rule_name.to_string(),
+                },
+            );
+        }
+        return Ok(false);
+    }
     let content = rule_match_content(rule, torrent);
     let includes = rule.includes.clone();
     if !includes.is_empty() {
         let mut included = false;
         for pattern in &includes {
-            if regex_search(pattern, &content)? {
+            if regex_search(pattern, &content) {
                 included = true;
                 break;
             }
@@ -357,7 +400,7 @@ fn match_rule(
     }
     let excludes = rule.excludes.clone();
     for pattern in excludes {
-        if regex_search(&pattern, &content)? {
+        if regex_search(&pattern, &content) {
             if let Some(trace) = trace.as_mut() {
                 trace.push(torrent, TraceEvent::ExcludeMatched { exclude: pattern });
             }
@@ -365,7 +408,7 @@ fn match_rule(
         }
     }
     if let Some(size_range) = rule.size_range.clone() {
-        if !match_size(torrent, &size_range, metainfo_options, episode_count_cache)? {
+        if !match_size(torrent, &size_range, metainfo_options, episode_count_cache) {
             if let Some(trace) = trace.as_mut() {
                 trace.push(torrent, TraceEvent::SizeMismatch { size_range });
             }
@@ -373,7 +416,7 @@ fn match_rule(
         }
     }
     if let Some(seeders) = rule.seeders {
-        if torrent.seeders < seeders {
+        if seeders > 0 && torrent.seeders < seeders {
             if let Some(trace) = trace.as_mut() {
                 trace.push(torrent, TraceEvent::SeedersMismatch { seeders });
             }
@@ -415,7 +458,7 @@ fn match_tmdb_rule(rule: &RuleSpec, media: &MediaSnapshot) -> bool {
     true
 }
 
-/// 计算规则实际用于正则匹配的内容。
+/// 计算规则实际用于正则匹配的内容；显式指定 match 字段但字段全空时返回空串，绝不回退全文。
 fn rule_match_content(rule: &RuleSpec, torrent: &TorrentSnapshot) -> String {
     if rule.match_fields.is_empty() {
         return torrent.default_content();
@@ -426,11 +469,7 @@ fn rule_match_content(rule: &RuleSpec, torrent: &TorrentSnapshot) -> String {
             content.extend(values.iter().filter(|item| !item.is_empty()).cloned());
         }
     }
-    if content.is_empty() {
-        torrent.default_content()
-    } else {
-        content.join(" ")
-    }
+    content.join(" ")
 }
 
 /// 匹配大小范围，剧集按总集数折算单集大小。
@@ -439,7 +478,10 @@ fn match_size(
     size_range: &str,
     metainfo_options: &ParseOptions,
     episode_count_cache: &mut HashMap<String, i64>,
-) -> FilterResult<bool> {
+) -> bool {
+    if size_range.trim().is_empty() {
+        return true;
+    }
     let cache_key = format!("{}\n{}", torrent.title, torrent.description);
     let episode_count = match episode_count_cache.get(&cache_key) {
         Some(value) => *value,
@@ -456,42 +498,78 @@ fn match_size(
         }
     }
     .max(1) as f64;
-    let torrent_size = torrent.size / episode_count;
-    match parse_size_range(size_range)? {
-        SizeRange::Between(min, max) => Ok(min <= torrent_size && torrent_size <= max),
-        SizeRange::Gte(min) => Ok(torrent_size >= min),
-        SizeRange::Lte(max) => Ok(torrent_size <= max),
-        SizeRange::Unknown => Ok(false),
+    let raw_size = if torrent.size.is_finite() && torrent.size >= 0.0 {
+        torrent.size
+    } else {
+        0.0
+    };
+    let torrent_size = raw_size / episode_count;
+    match parse_size_range(size_range) {
+        SizeRange::Between(min, max) => min <= torrent_size && torrent_size <= max,
+        SizeRange::Gte(min) => torrent_size >= min,
+        SizeRange::Gt(min) => torrent_size > min,
+        SizeRange::Lte(max) => torrent_size <= max,
+        SizeRange::Lt(max) => torrent_size < max,
+        SizeRange::Unknown => false,
     }
 }
 
 enum SizeRange {
     Between(f64, f64),
     Gte(f64),
+    Gt(f64),
     Lte(f64),
+    Lt(f64),
     Unknown,
 }
 
-/// 解析大小规则，单位与 Python 旧实现保持为 MB。
-fn parse_size_range(size_range: &str) -> FilterResult<SizeRange> {
-    let size_range = size_range.trim();
-    if let Some((left, right)) = size_range.split_once('-') {
-        return Ok(SizeRange::Between(
-            parse_f64(left.trim(), "大小范围")? * SIZE_UNIT,
-            parse_f64(right.trim(), "大小范围")? * SIZE_UNIT,
-        ));
+fn parse_non_negative_finite(value: &str) -> Option<f64> {
+    let parsed = value.trim().parse::<f64>().ok()?;
+    (parsed.is_finite() && parsed >= 0.0).then_some(parsed)
+}
+
+/// 解析大小规则（单位 MB），与 Python `_parse_size_range` 保持 100% 一致语义。
+fn parse_size_range(size_range: &str) -> SizeRange {
+    let normalized = size_range.trim();
+    if normalized.is_empty() {
+        return SizeRange::Unknown;
     }
-    if let Some(value) = size_range.strip_prefix('>') {
-        return Ok(SizeRange::Gte(
-            parse_f64(value.trim(), "大小范围")? * SIZE_UNIT,
-        ));
+    if let Some(value) = normalized.strip_prefix(">=") {
+        return parse_non_negative_finite(value)
+            .map(|v| SizeRange::Gte(v * SIZE_UNIT))
+            .unwrap_or(SizeRange::Unknown);
     }
-    if let Some(value) = size_range.strip_prefix('<') {
-        return Ok(SizeRange::Lte(
-            parse_f64(value.trim(), "大小范围")? * SIZE_UNIT,
-        ));
+    if let Some(value) = normalized.strip_prefix('>') {
+        return parse_non_negative_finite(value)
+            .map(|v| SizeRange::Gt(v * SIZE_UNIT))
+            .unwrap_or(SizeRange::Unknown);
     }
-    Ok(SizeRange::Unknown)
+    if let Some(value) = normalized.strip_prefix("<=") {
+        return parse_non_negative_finite(value)
+            .map(|v| SizeRange::Lte(v * SIZE_UNIT))
+            .unwrap_or(SizeRange::Unknown);
+    }
+    if let Some(value) = normalized.strip_prefix('<') {
+        return parse_non_negative_finite(value)
+            .map(|v| SizeRange::Lt(v * SIZE_UNIT))
+            .unwrap_or(SizeRange::Unknown);
+    }
+    if let Some((left, right)) = normalized.split_once('-') {
+        let left_str = left.trim();
+        let right_str = right.trim();
+        if !left_str.is_empty() && !right_str.is_empty() {
+            if let (Some(mut min_val), Some(mut max_val)) = (
+                parse_non_negative_finite(left_str),
+                parse_non_negative_finite(right_str),
+            ) {
+                if min_val > max_val {
+                    std::mem::swap(&mut min_val, &mut max_val);
+                }
+                return SizeRange::Between(min_val * SIZE_UNIT, max_val * SIZE_UNIT);
+            }
+        }
+    }
+    SizeRange::Unknown
 }
 
 /// 返回发布时间规则不匹配原因，供调试日志复用。
@@ -523,23 +601,38 @@ fn match_publish_time_event(
     }
 }
 
-/// 执行忽略大小写的正则搜索，按规则文本缓存编译结果。
-fn regex_search(pattern: &str, content: &str) -> FilterResult<bool> {
+/// 执行忽略大小写的安全正则搜索：先做静态 ReDoS 拦截，非法正则与回溯超限安全降级返回 false。
+fn regex_search(pattern: &str, content: &str) -> bool {
     let cache_key = format!("(?i){pattern}");
+    let cached = {
+        let mut cache = REGEX_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.get_cloned(&cache_key)
+    };
+    if let Some(entry) = cached {
+        return entry
+            .as_ref()
+            .and_then(|regex| regex.is_match(content).ok())
+            .unwrap_or(false);
+    }
+    let compiled = if has_regex_redos_risk(pattern) {
+        None
+    } else {
+        FancyRegexBuilder::new(&cache_key)
+            .backtrack_limit(REGEX_BACKTRACK_LIMIT)
+            .build()
+            .ok()
+    };
+    let matched = compiled
+        .as_ref()
+        .and_then(|regex| regex.is_match(content).ok())
+        .unwrap_or(false);
     let mut cache = REGEX_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(regex) = cache.get_cloned(&cache_key) {
-        return regex
-            .is_match(content)
-            .map_err(|error| FilterError::new(error.to_string()));
-    }
-    let regex = FancyRegex::new(&cache_key).map_err(|error| FilterError::new(error.to_string()))?;
-    let result = regex
-        .is_match(content)
-        .map_err(|error| FilterError::new(error.to_string()))?;
-    cache.insert(cache_key, regex);
-    Ok(result)
+    cache.insert(cache_key, compiled);
+    matched
 }
 
 /// 返回规则组日志展示名称，匹配 Python 旧路径的 name/rule_string 回退顺序。
@@ -612,4 +705,305 @@ fn parse_f64(value: &str, context: &str) -> FilterResult<f64> {
         .trim()
         .parse::<f64>()
         .map_err(|error| FilterError::new(format!("{context}解析失败: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metainfo::ParseOptions;
+
+    fn make_torrent(
+        title: &str,
+        desc: &str,
+        labels: &[&str],
+        size_mb: f64,
+        pri: i64,
+    ) -> TorrentSnapshot {
+        let mut fields = HashMap::new();
+        if !title.is_empty() {
+            fields.insert("title".to_string(), vec![title.to_string()]);
+        }
+        if !desc.is_empty() {
+            fields.insert("description".to_string(), vec![desc.to_string()]);
+        }
+        if !labels.is_empty() {
+            fields.insert(
+                "labels".to_string(),
+                labels.iter().map(|s| s.to_string()).collect(),
+            );
+        }
+        TorrentSnapshot::new(
+            "TestSite".to_string(),
+            title.to_string(),
+            desc.to_string(),
+            labels.iter().map(|s| s.to_string()).collect(),
+            fields,
+            size_mb * SIZE_UNIT,
+            10,
+            Some(1.0),
+            30.0,
+            pri,
+        )
+    }
+
+    fn default_opts() -> Arc<ParseOptions> {
+        ParseOptions::empty()
+    }
+
+    #[test]
+    fn size_range_aligns_all_six_boundary_semantics() {
+        let opts = default_opts();
+        let media = MediaSnapshot::new(false, HashMap::new());
+        let torrent_100 = make_torrent("Movie 1080p", "", &[], 100.0, 0);
+        let torrent_150 = make_torrent("Movie 1080p", "", &[], 150.0, 0);
+
+        let check = |range: &str, torrent: &TorrentSnapshot| -> bool {
+            let mut rules = HashMap::new();
+            rules.insert(
+                "SZ".to_string(),
+                RuleSpec {
+                    size_range: Some(range.to_string()),
+                    ..RuleSpec::default()
+                },
+            );
+            let matcher = RuleMatcher::new(rules);
+            let groups = vec![FilterGroup::new("g".to_string(), "SZ".to_string()).unwrap()];
+            let (res, _) = filter_torrents(
+                &groups,
+                std::slice::from_ref(torrent),
+                &matcher,
+                &media,
+                &opts,
+                false,
+            )
+            .expect("size_range should not error");
+            !res.is_empty()
+        };
+
+        // 1. 严格大于/小于拒绝边界 100MB
+        assert!(!check(">100", &torrent_100));
+        assert!(check(">100", &torrent_150));
+        assert!(!check("<100", &torrent_100));
+        assert!(check("<150", &torrent_100));
+        // 2. >= / <= 放行边界且不抛错
+        assert!(check(">=100", &torrent_100));
+        assert!(check("<=100", &torrent_100));
+        // 3. 反向区间自动交换归一化
+        assert!(check("200-100", &torrent_150));
+        assert!(check("200-100", &torrent_100));
+        // 4. 非有限值 0-inf / nan 拒绝且不抛错
+        assert!(!check("0-inf", &torrent_100));
+        assert!(!check("0-nan", &torrent_100));
+        // 5. 负值 >-10 / -10-200 拒绝且不抛错
+        assert!(!check(">-10", &torrent_100));
+        assert!(!check("-10-200", &torrent_100));
+        // 6. 非法单值/文本安全拒绝且不抛错
+        assert!(!check("100", &torrent_100));
+        assert!(!check(">=abc", &torrent_100));
+    }
+
+    #[test]
+    fn empty_groups_keep_all_torrents_and_empty_tier_errors_when_reached() {
+        let opts = default_opts();
+        let media = MediaSnapshot::new(false, HashMap::new());
+        let matcher = RuleMatcher::new(HashMap::from([(
+            "R1".to_string(),
+            RuleSpec {
+                includes: vec!["alpha".to_string()],
+                ..RuleSpec::default()
+            },
+        )]));
+        let t1 = make_torrent("alpha", "", &[], 100.0, 42);
+        let t2 = make_torrent("beta", "", &[], 100.0, 7);
+
+        // 空 rule_string 组全部跳过后应保留所有种子原 pri_order
+        assert!(FilterGroup::new("empty".to_string(), "   ".to_string()).is_none());
+        let (kept, _) = filter_torrents(&[], &[t1, t2], &matcher, &media, &opts, false).unwrap();
+        assert_eq!(kept, vec![(0, 42), (1, 7)]);
+
+        // R1 > > R2：命中 R1 时延迟解析不报错，未命中 R1 落入空层级时返回错误
+        let group = FilterGroup::new("g".to_string(), "R1 > > R2".to_string()).unwrap();
+        assert_eq!(group.levels, vec!["R1", "", "R2"]);
+        let t_hit = make_torrent("alpha", "", &[], 100.0, 0);
+        let (hit_res, _) = filter_torrents(
+            std::slice::from_ref(&group),
+            &[t_hit],
+            &matcher,
+            &media,
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(hit_res, vec![(0, 100)]);
+
+        let t_miss = make_torrent("other", "", &[], 100.0, 0);
+        assert!(filter_torrents(&[group], &[t_miss], &matcher, &media, &opts, false).is_err());
+    }
+
+    #[test]
+    fn redos_invalid_regex_empty_desc_match_fields_and_pure_tmdb() {
+        let opts = default_opts();
+        let mut rules = HashMap::new();
+        rules.insert(
+            "REDOS".to_string(),
+            RuleSpec {
+                includes: vec![r"(a+)+\1b".to_string()],
+                ..RuleSpec::default()
+            },
+        );
+        rules.insert(
+            "BADRE".to_string(),
+            RuleSpec {
+                includes: vec!["[unclosed".to_string()],
+                ..RuleSpec::default()
+            },
+        );
+        rules.insert(
+            "NOONE".to_string(),
+            RuleSpec {
+                excludes: vec!["one".to_string(), "none".to_string()],
+                ..RuleSpec::default()
+            },
+        );
+        rules.insert(
+            "GZ".to_string(),
+            RuleSpec {
+                includes: vec!["官方".to_string()],
+                match_fields: vec!["labels".to_string()],
+                ..RuleSpec::default()
+            },
+        );
+        rules.insert(
+            "ONLYTMDB".to_string(),
+            RuleSpec {
+                tmdb: HashMap::from([("title_year".to_string(), "TestMovie (2024)".to_string())]),
+                ..RuleSpec::default()
+            },
+        );
+        let matcher = RuleMatcher::new(rules);
+        let empty_media = MediaSnapshot::new(false, HashMap::new());
+
+        // ReDoS 与非法正则安全降级为 false，不报错、不卡顿
+        let long_a = format!("{}c", "a".repeat(40));
+        let t_redos = make_torrent(&long_a, "", &[], 100.0, 0);
+        let g_redos = FilterGroup::new("r".to_string(), "REDOS".to_string()).unwrap();
+        let (res, _) =
+            filter_torrents(&[g_redos], &[t_redos], &matcher, &empty_media, &opts, false).unwrap();
+        assert!(res.is_empty());
+
+        let t_bad = make_torrent("anything", "", &[], 100.0, 0);
+        let g_bad = FilterGroup::new("b".to_string(), "!BADRE".to_string()).unwrap();
+        let (res, _) =
+            filter_torrents(&[g_bad], &[t_bad], &matcher, &empty_media, &opts, false).unwrap();
+        assert_eq!(res, vec![(0, 100)]);
+
+        // description="" 不拼 "None"，exclude: ["one", "none"] 放行
+        let t_no_desc = make_torrent("Movie 1080p", "", &[], 100.0, 0);
+        let g_no_one = FilterGroup::new("n".to_string(), "NOONE".to_string()).unwrap();
+        let (res, _) = filter_torrents(
+            &[g_no_one],
+            &[t_no_desc],
+            &matcher,
+            &empty_media,
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res, vec![(0, 100)]);
+
+        // GZ (match=["labels"]) 在 labels 为空时不回退全文，不误判副标题 "Netflix 官方中字"
+        let t_no_label = make_torrent("Movie 1080p", "Netflix 官方中字", &[], 100.0, 0);
+        let t_with_label = make_torrent("Movie 1080p", "", &["官方"], 100.0, 0);
+        let g_gz = FilterGroup::new("gz".to_string(), "GZ".to_string()).unwrap();
+        let (res, _) = filter_torrents(
+            &[g_gz],
+            &[t_no_label, t_with_label],
+            &matcher,
+            &empty_media,
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res, vec![(1, 100)]);
+
+        // 纯 TMDB 规则：命中返回 true，未命中或无 mediainfo 返回 false
+        let t_any = make_torrent("Movie", "", &[], 100.0, 0);
+        let g_tmdb = FilterGroup::new("t".to_string(), "ONLYTMDB".to_string()).unwrap();
+        let (miss_no_media, _) = filter_torrents(
+            std::slice::from_ref(&g_tmdb),
+            std::slice::from_ref(&t_any),
+            &matcher,
+            &empty_media,
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert!(miss_no_media.is_empty());
+
+        let wrong_media = MediaSnapshot::new(
+            true,
+            HashMap::from([("title_year".to_string(), vec!["OTHER (2020)".to_string()])]),
+        );
+        let (miss_wrong_media, _) = filter_torrents(
+            std::slice::from_ref(&g_tmdb),
+            std::slice::from_ref(&t_any),
+            &matcher,
+            &wrong_media,
+            &opts,
+            false,
+        )
+        .unwrap();
+        assert!(miss_wrong_media.is_empty());
+
+        let ok_media = MediaSnapshot::new(
+            true,
+            HashMap::from([(
+                "title_year".to_string(),
+                vec!["TESTMOVIE (2024)".to_string()],
+            )]),
+        );
+        let (hit_media, _) =
+            filter_torrents(&[g_tmdb], &[t_any], &matcher, &ok_media, &opts, false).unwrap();
+        assert_eq!(hit_media, vec![(0, 100)]);
+    }
+
+    #[test]
+    fn chained_rule_groups_preserve_tiered_priorities() {
+        let opts = default_opts();
+        let media = MediaSnapshot::new(false, HashMap::new());
+        let matcher = RuleMatcher::new(HashMap::from([
+            (
+                "4K".to_string(),
+                RuleSpec {
+                    includes: vec!["2160p".to_string()],
+                    ..RuleSpec::default()
+                },
+            ),
+            (
+                "1080P".to_string(),
+                RuleSpec {
+                    includes: vec!["1080p".to_string()],
+                    ..RuleSpec::default()
+                },
+            ),
+            (
+                "CNSUB".to_string(),
+                RuleSpec {
+                    includes: vec!["中字".to_string()],
+                    ..RuleSpec::default()
+                },
+            ),
+        ]));
+        let t_4k = make_torrent("Movie 2160p", "中字", &[], 100.0, 0);
+        let t_1080 = make_torrent("Movie 1080p", "中字", &[], 100.0, 0);
+
+        // 多档组在前 + 单档组在后：单档组不得覆盖前组优先级
+        let groups = vec![
+            FilterGroup::new("res".to_string(), "4K > 1080P".to_string()).unwrap(),
+            FilterGroup::new("sub".to_string(), "CNSUB".to_string()).unwrap(),
+        ];
+        let (res, _) =
+            filter_torrents(&groups, &[t_4k, t_1080], &matcher, &media, &opts, false).unwrap();
+        assert_eq!(res, vec![(0, 100), (1, 99)]);
+    }
 }

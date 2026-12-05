@@ -69,6 +69,16 @@ pub(super) static EMBY_TMDB_RE_LIST: Lazy<Vec<Regex>> = Lazy::new(|| {
         Regex::new(r"(?i)\(tmdb[=\-]\s*(\d+)\s*\)").unwrap(),
     ]
 });
+pub(super) static DOUBAN_ID_RE_LIST: Lazy<Vec<Regex>> = Lazy::new(|| {
+    vec![
+        Regex::new(r"(?i)\[doubanid[=\-]\s*(\d*)\s*\]").unwrap(),
+        Regex::new(r"(?i)\[douban[=\-]\s*(\d*)\s*\]").unwrap(),
+        Regex::new(r"(?i)\{doubanid[=\-]\s*(\d*)\s*\}").unwrap(),
+        Regex::new(r"(?i)\{douban[=\-]\s*(\d*)\s*\}").unwrap(),
+        Regex::new(r"(?i)\(doubanid[=\-]\s*(\d+)\s*\)").unwrap(),
+        Regex::new(r"(?i)\(douban[=\-]\s*(\d+)\s*\)").unwrap(),
+    ]
+});
 pub(super) static BANGUMI_ID_RE_LIST: Lazy<Vec<Regex>> = Lazy::new(|| {
     vec![
         Regex::new(r"\[bangumiid[=\-]\s*(\d*)\s*\]").unwrap(),
@@ -113,6 +123,9 @@ pub(super) static FILE_SIZE_RE: Lazy<Regex> = Lazy::new(|| {
 });
 pub(super) static DATE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\d{4}[\s._-]\d{1,2}[\s._-]\d{1,2}").unwrap());
+pub(super) static CRC32_BRACKET_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\[([0-9A-Fa-f]{8})\]|\(([0-9A-Fa-f]{8})\)|【([0-9A-Fa-f]{8})】").unwrap()
+});
 pub(super) static DIY_RE: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(r"(?<![A-Za-z0-9])DIY(?![A-Za-z0-9])")
         .case_insensitive(true)
@@ -144,6 +157,13 @@ pub(super) static EPISODE_PATTERN: Lazy<Regex> = Lazy::new(|| {
         .build()
         .unwrap()
 });
+/// 整词匹配显式 SxxEyy/Exx/EPxx 季集标记，避免非季集子串误清空前置裸数字集号猜测。
+pub(super) static EXPLICIT_EPISODE_OVERRIDE_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"^(?:S\d{1,2})?EP?\d{1,4}(?:-?EP?\d{1,4})*$")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
 pub(super) static PART_PATTERN: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(
         r"(^PART[0-9ABI]{0,2}$|^CD[0-9]{0,2}$|^DVD[0-9]{0,2}$|^DISK[0-9]{0,2}$|^DISC[0-9]{0,2}$)",
@@ -163,7 +183,7 @@ pub(super) static SOURCE_PATTERN: Lazy<Regex> = Lazy::new(|| {
 });
 pub(super) static EFFECT_PATTERN: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(
-        r"(^SDR$|^HDR\d*$|^HDRVIVID$|^DOLBY$|^DOVI$|^DV$|^3D$|^REPACK$|^HLG$|^HDR10(\+|Plus)$|^HDR10P$|^VIVID$|^EDR$|^HQ$)",
+        r"(^SDR$|^HDR\d*$|^HDRVIVID$|^DOLBYVISION$|^DOLBY$|^DOVI$|^DV$|^3D$|^REPACK$|^HLG$|^HDR10(\+|Plus)$|^HDR10P$|^VIVID$|^EDR$|^HQ$)",
     )
     .case_insensitive(true)
     .build()
@@ -171,7 +191,7 @@ pub(super) static EFFECT_PATTERN: Lazy<Regex> = Lazy::new(|| {
 });
 pub(super) static RESOURCES_TYPE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(
-        r"(^BLURAY$|^HDTV$|^UHDTV$|^HDDVD$|^WEBRIP$|^DVDRIP$|^BDRIP$|^BLU$|^WEB$|^BD$|^HDRip$|^REMUX$|^UHD$)|(^SDR$|^HDR\d*$|^HDRVIVID$|^DOLBY$|^DOVI$|^DV$|^3D$|^REPACK$|^HLG$|^HDR10(\+|Plus)$|^HDR10P$|^VIVID$|^EDR$|^HQ$)",
+        r"(^BLURAY$|^HDTV$|^UHDTV$|^HDDVD$|^WEBRIP$|^DVDRIP$|^BDRIP$|^BLU$|^WEB$|^BD$|^HDRip$|^REMUX$|^UHD$)|(^SDR$|^HDR\d*$|^HDRVIVID$|^DOLBYVISION$|^DOLBY$|^DOVI$|^DV$|^3D$|^REPACK$|^HLG$|^HDR10(\+|Plus)$|^HDR10P$|^VIVID$|^EDR$|^HQ$)",
     )
     .case_insensitive(true)
     .build()
@@ -191,7 +211,7 @@ pub(super) static NAME_MOVIE_WORDS_PATTERN: Lazy<Regex> = Lazy::new(|| {
 });
 pub(super) static NAME_NOSTRING_PATTERN: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(
-        r"^PTS|^JADE|^AOD|^CHC|^[A-Z]{1,4}TV[\-0-9UVHDK]*|\d{1,2}th|\d{1,2}bit|IMAX|^3D|\s+3D|\s+DC$|[第\s共]+[0-9一二三四五六七八九十\-\s]+季|[第\s共]+[0-9一二三四五六七八九十百零\-\s]+[集话話]|连载|日剧|美剧|电视剧|动画片|动漫|欧美|西德|日韩|超高清|高清|无水印|下载|蓝光|翡翠台|梦幻天堂·龙网|★?\d*月?新番|最终季|合集|[多中国英葡法俄日韩德意西印泰台港粤双文语简繁体特效内封官译外挂]+字幕|版本|出品|台版|港版|\w+字幕组|\w+字幕社|未删减版|UNCUT$|UNRATE$|WITH EXTRAS$|RERIP$|SUBBED$|PROPER$|REPACK$|SEASON$|EPISODE$|Complete$|Extended$|Extended Version$|S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|EP?\d{2,4}\s*-\s*EP?\d{2,4}|EP?\d{2,4}|\s+EP?\d{1,4}|CD[\s.]*[1-9]|DVD[\s.]*[1-9]|DISK[\s.]*[1-9]|DISC[\s.]*[1-9]|[248]K|\d{3,4}[PIX]+|CD[\s.]*[1-9]|DVD[\s.]*[1-9]|DISK[\s.]*[1-9]|DISC[\s.]*[1-9]|\s+GB",
+        r"^PTS|^JADE|^AOD|^CHC|^[A-Z]{1,4}TV[\-0-9UVHDK]*|\d{1,2}th|\d{1,2}bit|IMAX|^3D|\s+3D|\s+DC$|[第\s共]+[0-9一二三四五六七八九十两兩〇\-\s]+季|[第\s共]+[0-9一二三四五六七八九十百零两兩〇\-\s]+[集话話]|连载|日剧|美剧|电视剧|动画片|动漫|欧美|西德|日韩|超高清|高清|无水印|下载|蓝光|翡翠台|梦幻天堂·龙网|★?\d*月?新番|最[终終]季|合集|[多中国英葡法俄日韩德意西印泰台港粤双文语简繁体特效内封官译外挂]+字幕|版本|出品|台版|港版|\w+字幕组|\w+字幕社|未删减版|UNCUT$|UNRATE$|WITH EXTRAS$|RERIP$|SUBBED$|PROPER$|REPACK$|SEASON$|EPISODE$|Complete$|Extended$|Extended Version$|S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|EP?\d{2,4}\s*-\s*EP?\d{2,4}|EP?\d{2,4}|\s+EP?\d{1,4}|CD[\s.]*[1-9]|DVD[\s.]*[1-9]|DISK[\s.]*[1-9]|DISC[\s.]*[1-9]|[248]K|\d{3,4}[PIX]+|CD[\s.]*[1-9]|DVD[\s.]*[1-9]|DISK[\s.]*[1-9]|DISC[\s.]*[1-9]|\s+GB",
     )
     .case_insensitive(true)
     .build()
@@ -240,31 +260,51 @@ pub(super) static TITLE_EPISODE_RE: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 pub(super) static SUBTITLE_SEASON_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"(?<!(?:不包含|不包括|不含)\s*)(?<![全共]\s*)(?:第|[\s\[【])\s*([0-9一二三四五六七八九十百零]+)\s*(?:季?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零]+)\s*)?季")
+    RegexBuilder::new(r"(?<!(?:不包含|不包括|不含)\s*)(?<![全共]\s*)(?:第|[\s\[【])\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*(?:季?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*)?季")
         .case_insensitive(true)
         .build()
         .unwrap()
 });
 pub(super) static SUBTITLE_SEASON_ALL_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"[全共]\s*([0-9一二三四五六七八九十百零]+)\s*季")
+    RegexBuilder::new(r"[全共]\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*季")
         .case_insensitive(true)
         .build()
         .unwrap()
 });
+pub(super) static SUBTITLE_FINAL_SEASON_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"最[终終]季|(?<![A-Za-z0-9])Final[\s._-]+Season(?![A-Za-z0-9])")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
+pub(super) static SUBTITLE_JP_SEASON_PERIOD_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"(?<!(?:不包含|不包括|不含)\s*)(?<![全共]\s*)第\s*([0-9一二三四五六七八九十百零两兩〇弐参]+)\s*(?:期?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇弐参]+)\s*)?期(?!\s*[全共](?![0-9一二三四五六七八九十百零两兩〇弐参]))")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
+pub(super) static JAPANESE_KANA_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"[\u{3040}-\u{30ff}]").unwrap());
 pub(super) static SUBTITLE_EPISODE_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"(?<!(?:不包含|不包括|不含)\s*)(?<![全共]\s*)(?:第|[\s\[【])\s*(?:EP?)?([0-9一二三四五六七八九十百零]+)\s*(?:[集话話期幕]?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零]+)\s*)?([集话話期幕])(?!\s*全(?![0-9一二三四五六七八九十百零]))")
+    RegexBuilder::new(r"(?<!(?:不包含|不包括|不含)\s*)(?<![全共]\s*)(?:第|[\s\[【])\s*(?:EP?)?([0-9一二三四五六七八九十百零两兩〇]+)\s*(?:[集话話期幕]?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*)?([集话話期幕])(?!\s*全(?![0-9一二三四五六七八九十百零两兩〇]))")
         .case_insensitive(true)
         .build()
         .unwrap()
 });
 pub(super) static SUBTITLE_EPISODE_ALL_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"([0-9一二三四五六七八九十百零]+)\s*集\s*全|[全共]\s*([0-9一二三四五六七八九十百零]+)\s*[集话話期幕]")
+    RegexBuilder::new(r"([0-9一二三四五六七八九十百零两兩〇]+)\s*集\s*全|[全共]\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*[集话話期幕]")
         .case_insensitive(true)
         .build()
         .unwrap()
 });
 pub(super) static SUBTITLE_EPISODE_RANGE_FIN_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"(?<!\d)\[?\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*(?:(?:Fin|End)(?![a-z0-9])|完结(?![\u{4e00}-\u{9fff}]))(?:\s*\](?!\d)|(?!\s*(?:\]\d|\d))\s*)")
+    RegexBuilder::new(r"(?<!\d)\[?\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*(?:(?:Fin|End)(?![a-z0-9])|完[结結](?![\u{4e00}-\u{9fff}]))(?:\s*\](?!\d)|(?!\s*(?:\]\d|\d))\s*)")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
+pub(super) static SUBTITLE_BRACKET_EPISODE_RANGE_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"(?<!\d)[\[【]\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*(?:(?:Fin|End)(?![a-z0-9])|完[结結])?\s*[\]】](?!\d)")
         .case_insensitive(true)
         .build()
         .unwrap()
@@ -292,10 +332,74 @@ pub(super) static ANIME_NAME_NOSTRING_RE: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(r"S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|EP?\d{2,4}\s*-\s*EP?\d{2,4}|EP?\d{2,4}|\s+EP?\d{1,4}|\s+GB").case_insensitive(true).build().unwrap()
 });
 pub(super) static ANIME_CATEGORY_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"[动漫画纪录片电影视连续剧集日美韩中港台海外亚洲华语大陆综艺原盘高清]{2,}|TV|Animation|Movie|Documentar|Anime")
-        .case_insensitive(true)
-        .build()
-        .unwrap()
+    RegexBuilder::new(
+        r"[动漫画纪录片电影视连续剧集日美韩中港台海外亚洲华语大陆综艺原盘高清]{2,}|(?<![A-Za-z0-9])(?:TV|Animations?|Movies?|Documentar(?:y|ies)?|Anime)(?![A-Za-z0-9])",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static ANIME_RESOURCE_TYPE_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"(?<![A-Za-z0-9])(WEB[\s._-]?DL|WEB[\s._-]?RIP|BD[\s._-]?RIP)(?![A-Za-z0-9])",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static ANIME_INVALID_TEAM_TECH_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(concat!(
+        r"^(?:",
+        r"WEB[\s._-]?DL|WEB[\s._-]?RIP|WEB|BD[\s._-]?RIP|BDRemux|Blu[\s._-]?Ray|BD|",
+        r"DVD|DVDRip|HDTV|UHDTV|HDRip|REMUX|UHD|SDTV|TVRip|RAWS?|",
+        r"\d{3,4}[pi]|[248]K|\d{3,4}x\d{3,4}|FHD|QHD|",
+        r"H\.?26[45]|x\.?26[45]|HEVC|AVC|AV1|VP9|VC-?1|MPEG-?[24]?|Xvid|DivX|",
+        r"\d{1,2}[\s._-]*bits?|Hi10P?|Ma10p|\d{2,3}fps|VFR|CFR|",
+        r"HDR\d*|HDR10\+|HDR10P|HDR10Plus|HDRVivid|Dolby|Dolby[\s._-]?Vision|DoVi|DV|HLG|SDR|3D|HQ|",
+        r"AAC\d*|FLAC|AC3|EAC3|DDP\d*|DD\+\d*|DD\d*|DTS|DTS-?HD|MA|HR|TrueHD|Atmos|LPCM|OPUS|Vorbis|MP3|ALAC|",
+        r"\d\.\d|\dAudios?|MP4|MKV|AVI|TS|ASS(?:x\d+)?|SRT|PGS|SUP|SUB|SSA|VTT|",
+        r"REPACK|PROPER|RERIP|UNCUT|EXTENDED|INTERNAL|COMPLETE|BATCH|COLLECTION|",
+        r"S\d{1,3}(?:E\d{1,4})?|EP?\d{1,4}|OVA|OAD|SP|NCOP\d*|NCED\d*|PV\d*|CM\d*|v\d{1,2}|FIN|END|",
+        r"CHS|CHT|SC|TC|GB|BIG5|JPSC|JPTC|JP|JPN|EN|ENG|CN|ZH|UTF8|TV|TV\s+Series|Anime|Movie|Animations?|",
+        r"(?=[0-9A-Fa-f]{8}$)(?=.*[0-9])(?=.*[A-Fa-f])[0-9A-Fa-f]{8}",
+        r")$"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static ANIME_INVALID_TEAM_CN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"^[★☆\s]*(?:",
+        r"(?:\d{2,4}年)?(?:\d{1,2}月|月)?新?番|",
+        r"(?:\d{2,4}年)?(?:[国國][创創]|[国國]漫|日漫|美漫|日[剧劇]|美[剧劇]|[韩韓][剧劇]|[国國][剧劇]|港[剧劇]|台[剧劇]|[动動][画畫]片?|[动動]漫|番[剧劇]|[综綜][艺藝]|[纪紀][录錄]片)(?:[连連][载載]|合集|全集|完[结結])?|",
+        r"(?:[国國][创創]|[国國]漫|日漫|美漫|[动動][画畫]|[动動]漫|新番)?(?:[连連][载載]中?|更新中?|已?完[结結]|[剧劇][场場]版|特[别別]篇|[总總]集篇|番外|特典|合集|全集|全\d+[集话話期])|",
+        r"(?:[简簡]繁|[简簡][体體]|繁[体體]|[简簡]中|繁中|[简簡]日|繁日|中日|中英|[双雙][语語]|多[语語]|中文|[国國][语語]|[粤粵][语語]|日[语語]|[国國][粤粵]|[国國]英|[国國]配|官[译譯]|特效|",
+        r"[内內]封|[内內]嵌|外[挂掛]|字幕|中字|[无無]字|生肉|熟肉|[简簡]|繁){2,}|",
+        r"招募.*",
+        r")[★☆\s]*$"
+    ))
+    .unwrap()
+});
+pub(super) static AT_ENCODER_TECH_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(concat!(
+        r"^(?:",
+        r"DIY|\d+|",
+        r"\d{3,4}[pi]|[248]K|\d{3,4}x\d{3,4}|UHD|FHD|QHD|HD|SD|",
+        r"H\.?26[45]|x\.?26[45]|HEVC|AVC|AV1|VP9|VC-?1|MPEG-?[24]?|Xvid|DivX|",
+        r"\d{1,2}bits?|Hi10P?|Ma10p|\d{2,3}fps|",
+        r"AAC\d*|FLAC|AC3|EAC3|DDP\d*|DD\+\d*|DD\d*|DTS|DTSHD|DTS-?HD|MA|HR|",
+        r"TrueHD|Atmos|LPCM|OPUS|Vorbis|MP3|ALAC|AV[3S]A|\dAudios?|",
+        r"HDR\d*|HDR10\+|HDR10P|HDR10Plus|HDRVivid|Dolby|DolbyVision|DoVi|DV|HLG|SDR|3D|HQ|EDR|VIVID|",
+        r"WEB-?DL|WEB|DL|WEBRip|Blu-?Ray|Blu|Ray|BDRip|BDRemux|BD|DVD|DVDRip|HDTV|UHDTV|HDRip|REMUX|SDTV|",
+        r"REPACK|PROPER|RERIP|UNCUT|UNRATED|EXTENDED|INTERNAL|COMPLETE|LIMITED|",
+        r"MKV|MP4|AVI|TS|ISO|ASS|SRT|PGS|SUP|",
+        r"CHS|CHT|SC|TC|GB|BIG5|JPSC|JPTC|JPN|ENG",
+        r")$"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
 });
 pub(super) static ANIME_PREPARE_CUT_RE: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(r"新番|月?番|[日美国][漫剧]")
@@ -308,8 +412,126 @@ pub(super) static AUXILIARY_CN_STEM_FULLMATCH_RE: Lazy<Regex> = Lazy::new(|| {
 });
 pub(super) static PARENT_LATIN_TITLE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[A-Za-z]{2,}").unwrap());
-pub(super) static SEASON_EPISODE_CN_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[第共]\s*[0-9一二三四五六七八九十百零]+\s*[季集话話]").unwrap());
+pub(super) static SEASON_EPISODE_CN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"[第共]\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[季集话話]").unwrap()
+});
+pub(super) static DECIMAL_ONLY_STEM_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"^(?:S\d{1,2}[\s._-]*)?(?:EP?)?\d{1,4}\.[1-9]\d?$")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
+pub(super) static SPECIAL_ONLY_STEM_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"^(?:SP|OVA|OAD|OAV|NCOP|NCED|PV|CM|MENU|SPECIAL|EXTRA|BONUS)(?:[\s._-]*(?:v\d+|\d{1,3}(?:\.\d+)?))?$",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static SPECIAL_SEASON_DIR_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"^(?:Specials|SPs|Season[\s._-]*0+|S0+)$")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
+// 小数集/总集篇标记，排除 5.1/7.1/2.0 等声道（后接 .0/.1 单数字）且保留 .1080p/.2160p 分辨率后缀
+pub(super) static DECIMAL_EPISODE_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(concat!(
+        r"(?:",
+        r"(?<![A-Za-z0-9])(?P<season_prefix>S\d{1,2}\s*)?EP?0*(?P<ep_explicit>\d{1,4})\.(?P<dec_explicit>[1-9]\d?)",
+        r"(?!\.[01](?![0-9]))(?=$|[\s._\-\]】)）])",
+        r"|",
+        r"(?:(?<=[\s])-\s*|(?<=[\[【]))0*(?P<ep_dash>\d{1,4})\.(?P<dec_dash>5)",
+        r"(?!\.[01](?![0-9]))(?=$|[\s._\-\]】)）])",
+        r"|",
+        r"第\s*0*(?P<ep_cn>\d{1,4})\.(?P<dec_cn>[1-9]\d?)\s*[集话話期]",
+        r")"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static PLUS_TILDE_EPISODE_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"(?<![A-Za-z0-9])(?P<season>S\d{1,2})?EP?(?P<ep1>\d{1,4})\s*[+~～]\s*EP?(?P<ep2>\d{1,4})(?![A-Za-z0-9])",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static BRACKET_EPISODE_PACK_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(concat!(
+        r"(?<!\d)[\[【]\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*",
+        r"(?:(?:Fin|End)(?![A-Za-z0-9])|完[结結]|合集|全集)?",
+        r"(?:\s*\+\s*(?:OVA|OAD|SP|特典|番外|剧场版|劇場版))?\s*[\]】](?!\d)"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static SPECIAL_EXTRA_TAG_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(concat!(
+        r"(?:\s+-\s+(?:SP\d{0,3}|OVA\d{0,3}|OAD\d{0,3}|OAV\d{0,3}|NCOP\d{0,3}|NCED\d{0,3})|",
+        r"[\[【]\s*(?:SP\d{0,3}|OVA\d{0,3}|OAD\d{0,3}|OAV\d{0,3}|NCOP\d{0,3}|NCED\d{0,3})\s*[\]】])",
+        r"(?=$|[\s._\-\[【(（\]】)）])"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static EXPLICIT_EPISODE_RANGE_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"(?<![A-Za-z0-9])(?:S\d{1,4})?EP?(\d{1,4})\s*[-~–]\s*(?:S\d{1,4})?EP?(\d{1,4})(?![A-Za-z0-9])",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static LEADING_DECIMAL_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"^(?P<prefix>(?:[\[【][^\]】]+[\]】]\s*)*)(?P<num>\d+\.\d+)(?=\s+[A-Za-z\u{4e00}-\u{9fff}]|[\u{4e00}-\u{9fff}])",
+    )
+    .unwrap()
+});
+pub(super) static LEADING_DASH_NUM_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r"^(?P<prefix>(?:[\[【][^\]】]+[\]】]\s*)*)(?P<num>\d{1,3})(?=\s+-\s+.+?(?:\s+-\s+\d{1,4}|[\[【]\d{1,4}(?:-\d{1,4})?[\]】]))",
+    )
+    .unwrap()
+});
+pub(super) static ANIME_TRAILING_EXTRA_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"(?:\s*-\s*(?:SP|OVA|OAD|OAV|NCOP|NCED)\d*|\s+(?:SP\d+|OVA\d*|OAD\d*|OAV\d*|NCOP\d+|NCED\d+))$",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static BRACKET_EPISODE_ONLY_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(r"^\d{1,4}(?:\s*[-~～–—]\s*\d{1,4})?(?:v\d+)?$")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+});
+pub(super) static MOVIE_COLLECTION_WORD_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(concat!(
+        r"(?<![A-Za-z0-9])(?:Trilogy|Quadrilogy|Pentalogy|Hexalogy|Heptalogy|Octology|",
+        r"Anthology|Collection|Saga|Complete[\s._-]+(?:Collection|Boxset|Set)|",
+        r"\d+[\s._-]*Films?)(?![A-Za-z0-9])|三部曲|系列合集|电影合集|電影合集"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+pub(super) static EXPLICIT_TV_MARKER_RE: Lazy<Regex> = Lazy::new(|| {
+    RegexBuilder::new(
+        r"(?<![A-Za-z0-9])(?:S\d{1,3}(?:E\d{1,4})?|Season[\s._-]*\d{1,2}|EP?\d{1,4})(?![A-Za-z0-9])|第\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[季集话話]",
+    )
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
 pub(super) static LEADING_ZERO_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^0+").unwrap());
 pub(super) static SUBTITLE_KEYWORD_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(字幕|双语|雙語|简体|繁体|简繁|繁日|中日|国语|国配|招募|片源|翻译|翻譯|校对|校對|内封|外挂|中字)")
@@ -358,14 +580,15 @@ pub(super) static ANIME_PREPARE_BRACKET_DIGIT_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\[\d+").unwrap());
 pub(super) static ANIME_PREPARE_MIXED_CHINESE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[\d|#:：\-()（）\u{4e00}-\u{9fff}]").unwrap());
-pub(super) static ANIME_EN_CN_SEASON_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[第共]\s*[0-9一二三四五六七八九十百零]+\s*[季集话話]").unwrap());
+pub(super) static ANIME_EN_CN_SEASON_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"[第共]\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[季集话話]").unwrap()
+});
 pub(super) static CHINESE_CHARS_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[\u{4e00}-\u{9fff}]+").unwrap());
 pub(super) static KEYWORD_MEDIA_PREFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(电影|电视剧|动漫|\s+电影|\s+电视剧|\s+动漫)").unwrap());
 pub(super) static KEYWORD_META_SUFFIX_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"第\s*[0-9一二三四五六七八九十]+\s*季|第\s*[0-9一二三四五六七八九十百零]+\s*集|[\s(]+(\d{4})[\s)]*").unwrap()
+    Regex::new(r"第\s*[0-9一二三四五六七八九十两兩〇]+\s*季|第\s*[0-9一二三四五六七八九十百零两兩〇]+\s*集|[\s(]+(\d{4})[\s)]*").unwrap()
 });
 pub(super) static EPISODE_VERSION_SUFFIX_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"v\d+$").unwrap());

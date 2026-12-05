@@ -16,6 +16,9 @@ fn compile_linear(pattern: &str) -> LinearRegex {
         .unwrap_or_else(|error| panic!("invalid linear metamusic regex {pattern}: {error}"))
 }
 
+pub(super) const SAMPLE_RATE_VALUE_ALT: &str =
+    r"44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192|352(?:\.8)?|384|705(?:\.6)?|768";
+
 pub(super) static AUDIO_FORMAT_RE: Lazy<LinearRegex> = Lazy::new(|| {
     compile_linear(
         r"(?i)(?:^|[^A-Z])(?P<format>DSD(?:64|128|256|512)?|DSF|DFF|SACD|FLAC|ALAC|APE|WAV|WAVE|AIFF?|PCM|MP3|AAC|M4A|OGG|VORBIS|OPUS|WMA)(?:$|[^A-Z])",
@@ -25,12 +28,14 @@ pub(super) static BIT_DEPTH_RE: Lazy<LinearRegex> = Lazy::new(|| {
     compile_linear(r"(?i)(?:^|[^\d])(?P<value>16|20|24|32)\s*(?:-?bit|bits?|位)(?:$|[^\w])")
 });
 pub(super) static SAMPLE_RATE_RE: Lazy<LinearRegex> = Lazy::new(|| {
-    compile_linear(
-        r"(?i)(?:^|[^\d])(?P<value>44(?:\.1)?|48|88(?:\.2)?|96|176(?:\.4)?|192|352(?:\.8)?|384|705(?:\.6)?|768)\s*k(?:hz)?(?:$|[^\w])",
-    )
+    compile_linear(&format!(
+        r"(?i)(?:^|[^\d.])(?P<value>{SAMPLE_RATE_VALUE_ALT})\s*(?P<unit>k(?:hz)?)(?:$|[^\w])"
+    ))
 });
 pub(super) static BITRATE_RE: Lazy<LinearRegex> = Lazy::new(|| {
-    compile_linear(r"(?i)(?:^|[^\d])(?P<value>\d{2,4})\s*k(?:bps?|b(?:it)?/?s?)?(?:$|[^a-z])")
+    compile_linear(
+        r"(?i)(?:^|[^\d.])(?P<value>\d{2,4})\s*(?P<unit>k(?:bps?|b(?:it)?/?s?)?)(?:$|[^a-z])",
+    )
 });
 pub(super) static LOSSLESS_RE: Lazy<LinearRegex> = Lazy::new(|| {
     compile_linear(r"(?i)(?:^|[^A-Za-z0-9])(?:lossless|无损音质|无损)(?:$|[^A-Za-z0-9])")
@@ -45,7 +50,7 @@ pub(super) static MUSIC_QUALITY_TOKEN_RE: Lazy<LinearRegex> = Lazy::new(|| {
         (?P<bracket>\[[^\]]*\])
         |(?P<year>\((?:19|20)\d{{2}}\))
         |(?P<ascii>{MUSIC_FORMAT_TOKEN_ALT})
-        |(?P<numeric>\b\d{{1,3}}\s*-?\s*bits?\b|\b\d{{2,4}}(?:(?:[.．]|\s)\d)?\s*k(?:hz|bps?)\b)
+        |(?P<numeric>\b(?:16|20|24|32)\s*-?\s*bits?\s*/\s*(?:{SAMPLE_RATE_VALUE_ALT})\s*k(?:hz)?\b|\b\d{{1,3}}\s*-?\s*bits?\b|\b\d{{2,4}}(?:(?:[.．]|\s)\d)?\s*k(?:hz|bps?)\b|\b(?:{SAMPLE_RATE_VALUE_ALT})\s*k\b)
         |(?P<marker>lossless|无损音质|无损|分[轨軌]|整[轨軌]|原抓|自抓|自扫|自掃)
         |(?P<collection>合集|精选)"
     ))
@@ -54,7 +59,7 @@ pub(super) static MUSIC_VIDEO_TOKEN_RE: Lazy<LinearRegex> =
     Lazy::new(|| compile_linear(&format!(r"(?i)(?:{MUSIC_VIDEO_TOKEN_ALT})")));
 pub(super) static MUSIC_SPEC_SEGMENT_RE: Lazy<Regex> = Lazy::new(|| {
     compile(&format!(
-        r"(?i)^(?:(?<![A-Za-z0-9])(?:{MUSIC_FORMAT_TOKEN_ALT}|{MUSIC_VIDEO_TOKEN_ALT}|single|ep|album)(?![A-Za-z0-9])|\d{{1,3}}\s*-?\s*bits?|\d{{2,4}}(?:(?:[.．]|\s)\d)?\s*k(?:hz|bps?)|lossless|无损音质|无损|分[轨軌]|整[轨軌]|原抓|自抓|自扫|自掃|合集|精选|[\s\-–—−－/+])+$"
+        r"(?i)^(?:(?<![A-Za-z0-9])(?:{MUSIC_FORMAT_TOKEN_ALT}|{MUSIC_VIDEO_TOKEN_ALT}|single|ep|album)(?![A-Za-z0-9])|\d{{1,3}}\s*-?\s*bits?|\d{{2,4}}(?:(?:[.．]|\s)\d)?\s*k(?:hz|bps?)|(?:{SAMPLE_RATE_VALUE_ALT})\s*k|lossless|无损音质|无损|分[轨軌]|整[轨軌]|原抓|自抓|自扫|自掃|合集|精选|[\s\-–—−－/+])+$"
     ))
 });
 pub(super) static MUSIC_TRAILING_SEGMENT_RE: Lazy<LinearRegex> = Lazy::new(|| {

@@ -5,13 +5,17 @@ use super::patterns::*;
 use super::regex::Regex;
 use anitomy_pure::elements::Category;
 use anitomy_pure::Parser;
+use fancy_regex::Captures;
 use golia_pinyin::{is_valid_syllable, segment};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 const MEDIA_TYPE_MOVIE: &str = "电影";
 const MEDIA_TYPE_TV: &str = "电视剧";
+const MEDIA_TYPE_COLLECTION: &str = "合集";
 const MEDIA_TYPE_UNKNOWN: &str = "未知";
+const TITLE_NUM_PLACEHOLDER: &str = "Mpnumtitletoken";
+const RESOLUTION_EPISODE_NUMS: &[i64] = &[480, 576, 720, 1080, 1440, 2160, 4320];
 
 #[derive(Clone, Copy, Default)]
 struct SubtitleSeasonGuard {
@@ -89,7 +93,16 @@ pub(crate) fn build_meta_info(
             subtitle_guard,
         )
     };
+    let team_before_restore = meta.resource_team.is_some();
     meta.anime_names_resolved = super::anime_titles::restore_names(&mut meta, &normalized_title);
+    if !team_before_restore
+        && meta
+            .resource_team
+            .as_deref()
+            .is_some_and(is_invalid_anime_release_group)
+    {
+        meta.resource_team = None;
+    }
     super::anime_titles::restore_explicit_episode(&mut meta, &normalized_title);
     if normalized_title != parsed_title {
         meta.kind = "anime".to_string();
@@ -149,15 +162,34 @@ pub(crate) fn build_meta_path(path: &str, options: &ParseOptions) -> MetaResult 
         .unwrap_or_default();
 
     let mut file_meta = build_meta_info(file_name, None, options, true);
+    let is_special_or_decimal_file = is_decimal_or_special_file_stem(stem);
     if should_use_parent_title_for_file_stem(stem, parent_name, &file_meta) {
         clear_parsed_title_for_parent_merge(&mut file_meta);
     }
-    let dir_meta = build_meta_info(parent_name, None, options, true);
-    if file_meta.media_type == MEDIA_TYPE_TV || dir_meta.media_type != MEDIA_TYPE_TV {
+    let dir_meta = if SPECIAL_SEASON_DIR_RE.is_match(parent_name.trim()) {
+        MetaResult {
+            kind: "video".to_string(),
+            title: parent_name.to_string(),
+            org_string: Some(parent_name.trim().to_string()),
+            media_type: MEDIA_TYPE_TV.to_string(),
+            begin_season: Some(0),
+            total_season: 1,
+            ..MetaResult::default()
+        }
+    } else {
+        build_meta_info(parent_name, None, options, true)
+    };
+    if file_meta.media_type == MEDIA_TYPE_TV
+        || dir_meta.media_type != MEDIA_TYPE_TV
+        || is_special_or_decimal_file
+    {
         merge_meta(&mut file_meta, &dir_meta);
     }
     let root_meta = build_meta_info(root_name, None, options, true);
-    if file_meta.media_type == MEDIA_TYPE_TV || root_meta.media_type != MEDIA_TYPE_TV {
+    if file_meta.media_type == MEDIA_TYPE_TV
+        || root_meta.media_type != MEDIA_TYPE_TV
+        || is_special_or_decimal_file
+    {
         merge_meta(&mut file_meta, &root_meta);
     }
     file_meta
@@ -291,6 +323,11 @@ pub(crate) fn find_explicit_metainfo(title: &str) -> ExplicitMetaInfo {
         }
     }
 
+    info.doubanid = remove_explicit_media_id(
+        &mut parsed_title,
+        info.doubanid,
+        DOUBAN_ID_RE_LIST.as_slice(),
+    );
     info.bangumiid = remove_explicit_media_id(
         &mut parsed_title,
         info.bangumiid,
@@ -316,6 +353,9 @@ pub(crate) fn find_explicit_metainfo(title: &str) -> ExplicitMetaInfo {
             .to_string();
     }
     info.tmdbid = remove_explicit_media_id(&mut parsed_title, info.tmdbid, &EMBY_TMDB_RE_LIST[1..]);
+    if parsed_title != title {
+        parsed_title = SPACE_RE.replace_all(parsed_title.trim(), " ").to_string();
+    }
 
     if info.media_source.is_none() {
         if let Some(value) = info.tmdbid.as_ref() {
@@ -485,19 +525,58 @@ fn parse_video(
             }
         }
     }
-    working_title = YEAR_RANGE_RE
-        .replace_all(&working_title, "$1$2")
+    let is_movie_collection = is_movie_year_range_collection(&working_title);
+    if is_movie_collection {
+        working_title = YEAR_RANGE_RE.replace_all(&working_title, "$1").to_string();
+    } else {
+        working_title = YEAR_RANGE_RE
+            .replace_all(&working_title, "$1$2")
+            .to_string();
+    }
+    working_title = PLUS_TILDE_EPISODE_RE
+        .replace_all(&working_title, |cap: &Captures<'_>| {
+            let season = cap.name("season").map(|m| m.as_str()).unwrap_or("");
+            let ep1 = cap.name("ep1").map(|m| m.as_str()).unwrap_or("");
+            let ep2 = cap.name("ep2").map(|m| m.as_str()).unwrap_or("");
+            format!("{season}E{ep1}-E{ep2}")
+        })
+        .to_string();
+    let bracket_episode_pack = extract_bracket_episode_pack(&working_title);
+    if bracket_episode_pack.is_some() {
+        working_title = BRACKET_EPISODE_PACK_RE
+            .replace_all(&working_title, " ")
+            .to_string();
+    }
+    let decimal_episode_ints = extract_decimal_episode_ints(&original_title);
+    if !decimal_episode_ints.is_empty() {
+        working_title = DECIMAL_EPISODE_RE
+            .replace_all(&working_title, |cap: &Captures<'_>| {
+                cap.name("season_prefix")
+                    .map(|m| format!(" {} ", m.as_str().trim()))
+                    .unwrap_or_else(|| " ".to_string())
+            })
+            .to_string();
+    }
+    working_title = SPECIAL_EXTRA_TAG_RE
+        .replace_all(&working_title, " ")
         .to_string();
     working_title = strip_file_size(&working_title);
     working_title = DATE_RE.replace_all(&working_title, "").to_string();
+    working_title = strip_crc32_checksum(&working_title);
 
     let mut tokens = TokenCursor::new(&working_title);
     let mut token = tokens.get_next();
     while let Some(current) = token {
         state.index += 1;
+        if is_crc32_token(&current) {
+            state.stop_name_flag = true;
+            token = tokens.get_next();
+            state.continue_flag = true;
+            continue;
+        }
         init_part(&mut meta, &mut state, &current, &mut tokens);
         if state.continue_flag {
-            init_name(&mut meta, &mut state, &current);
+            init_name(&mut meta, &mut state, &current, &tokens);
         }
         if state.continue_flag {
             init_year(&mut meta, &mut state, &current);
@@ -509,7 +588,14 @@ fn parse_video(
             init_season(&mut meta, &mut state, &current, isfile);
         }
         if state.continue_flag {
-            init_episode(&mut meta, &mut state, &current, isfile);
+            init_episode(
+                &mut meta,
+                &mut state,
+                &current,
+                &tokens,
+                &original_title,
+                isfile,
+            );
         }
         if state.continue_flag {
             init_resource_type(&mut meta, &mut state, &current);
@@ -556,10 +642,37 @@ fn parse_video(
     {
         meta.resource_type = meta.resource_type.map(|value| format!("{value} DIY"));
     }
+    if let Some((ep1, ep2)) = bracket_episode_pack {
+        if meta.begin_episode.is_none() {
+            meta.begin_episode = Some(ep1);
+            meta.end_episode = Some(ep2);
+            meta.total_episode = ep2 - ep1 + 1;
+            meta.media_type = MEDIA_TYPE_TV.to_string();
+        }
+    }
+    if !decimal_episode_ints.is_empty() {
+        if meta.media_type == MEDIA_TYPE_UNKNOWN {
+            meta.media_type = MEDIA_TYPE_TV.to_string();
+        }
+        sanitize_decimal_episode(&mut meta, &original_title, &decimal_episode_ints);
+    }
+    if is_movie_collection && meta.media_type != MEDIA_TYPE_TV {
+        meta.media_type = MEDIA_TYPE_COLLECTION.to_string();
+        meta.year = None;
+    }
     let org_string = meta.org_string.clone().unwrap_or_default();
-    init_subtitle(&mut meta, &org_string, SubtitleSeasonGuard::default());
+    init_subtitle(
+        &mut meta,
+        &org_string,
+        SubtitleSeasonGuard::default(),
+        None,
+        false,
+    );
     if let Some(subtitle) = subtitle {
         init_description(&mut meta, subtitle, subtitle_guard);
+    }
+    if !decimal_episode_ints.is_empty() {
+        sanitize_decimal_episode(&mut meta, &original_title, &decimal_episode_ints);
     }
     let cn_name = meta.cn_name.clone();
     meta.cn_name = fix_video_name(&mut meta, cn_name);
@@ -611,13 +724,14 @@ fn parse_anime(
         return meta;
     }
     let original_title = title.to_string();
-    let prepared = prepare_anime_title(title);
+    let (protected_title, leading_num_token) = protect_leading_numeric_anime_title(title);
+    let prepared = prepare_anime_title(&protected_title);
     let parsed = Parser::new(&prepared).parse().ok();
     // 未改变原文时复用同一次 anitomy 结果，常见英文文件名无需重复扫描。
-    let parsed_origin = (prepared != title)
-        .then(|| Parser::new(title).parse().ok())
+    let parsed_origin = (prepared != protected_title)
+        .then(|| Parser::new(&protected_title).parse().ok())
         .flatten();
-    let origin_elements = if prepared == title {
+    let origin_elements = if prepared == protected_title {
         parsed.as_ref()
     } else {
         parsed_origin.as_ref()
@@ -631,6 +745,13 @@ fn parse_anime(
 
     if let Some(elements) = parsed.as_ref() {
         let mut name = first_element(elements, Category::AnimeTitle);
+        let valid_initial_name = name.clone().filter(|candidate| {
+            is_valid_anime_title_candidate(
+                candidate,
+                origin_release_group.as_deref(),
+                matched_release_group.as_deref(),
+            )
+        });
         if should_replace_anime_name(
             name.as_deref(),
             origin_release_group.as_deref(),
@@ -638,12 +759,11 @@ fn parse_anime(
         ) {
             if let Some(candidate) = origin_name.as_ref().filter(|value| {
                 !should_retry_anime_name(Some(value.as_str()))
-                    && origin_release_group
-                        .as_deref()
-                        .is_none_or(|release_group| !value.eq_ignore_ascii_case(release_group))
-                    && matched_release_group
-                        .as_deref()
-                        .is_none_or(|release_group| !value.eq_ignore_ascii_case(release_group))
+                    && is_valid_anime_title_candidate(
+                        value,
+                        origin_release_group.as_deref(),
+                        matched_release_group.as_deref(),
+                    )
             }) {
                 name = Some(candidate.clone());
             }
@@ -676,32 +796,60 @@ fn parse_anime(
             origin_release_group.as_deref(),
             matched_release_group.as_deref(),
         ) {
-            name = Parser::new(&format!("[ANIME]{prepared}"))
+            if let Some(retry_name) = Parser::new(&format!("[ANIME]{prepared}"))
                 .parse()
                 .ok()
                 .as_ref()
-                .and_then(|elements| first_element(elements, Category::AnimeTitle));
+                .and_then(|elements| first_element(elements, Category::AnimeTitle))
+                .filter(|candidate| {
+                    is_valid_anime_title_candidate(
+                        candidate,
+                        origin_release_group.as_deref(),
+                        matched_release_group.as_deref(),
+                    )
+                })
+            {
+                name = Some(retry_name);
+            }
         }
         if should_replace_anime_name(
             name.as_deref(),
             origin_release_group.as_deref(),
             matched_release_group.as_deref(),
         ) {
-            name = FIRST_BRACKET_RE
+            let bracket_candidate = FIRST_BRACKET_RE
                 .captures(&prepared)
-                .and_then(|cap| cap.get(1).map(|item| item.as_str().trim().to_string()));
+                .and_then(|cap| cap.get(1).map(|item| item.as_str().trim().to_string()))
+                .filter(|candidate| {
+                    is_valid_anime_title_candidate(
+                        candidate,
+                        origin_release_group.as_deref(),
+                        matched_release_group.as_deref(),
+                    )
+                });
+            if bracket_candidate.is_some() {
+                name = bracket_candidate;
+            } else if valid_initial_name.is_some() {
+                name = valid_initial_name;
+            }
         }
         if let Some(name) = name {
             split_anime_name(&mut meta, &name, &original_title, &prepared);
             restore_anime_slash_en_name(&mut meta, &original_title);
         }
         if let Some(cn_name) = meta.cn_name.clone() {
-            meta.cn_name = Some(clean_anime_cn_name(&cn_name)).filter(|value| !value.is_empty());
+            let cleaned = clean_anime_cn_name(&cn_name);
+            let restored = restore_leading_numeric_token(&cleaned, leading_num_token.as_deref());
+            meta.cn_name = (!restored.is_empty()).then_some(restored);
         }
         if let Some(en_name) = meta.en_name.clone() {
             let fixed = clean_anime_en_name(&en_name);
             if !fixed.is_empty() {
-                meta.en_name = Some(to_title_case(&fixed));
+                let titled = to_title_case(&fixed);
+                meta.en_name = Some(restore_leading_numeric_token(
+                    &titled,
+                    leading_num_token.as_deref(),
+                ));
             }
         }
         if let Some(year) = first_element(elements, Category::AnimeYear)
@@ -763,15 +911,21 @@ fn parse_anime(
             first_element(elements, Category::VideoResolution).and_then(normalize_resource_pix);
         let preferred_leading =
             preferred_leading_anime_release_group(&original_title).filter(|group| {
+                if is_invalid_anime_release_group(group) {
+                    return false;
+                }
                 !(meta.cn_name.is_none()
                     && meta
                         .en_name
                         .as_deref()
                         .is_some_and(|en| normalize_ascii_key(en) == normalize_ascii_key(group)))
             });
-        meta.resource_team = matched_release_group
-            .or(preferred_leading)
-            .or(origin_release_group);
+        let matched_team = matched_release_group.map(|matched| {
+            expand_leading_bracket_at_group(&original_title, &matched).unwrap_or(matched)
+        });
+        let filtered_origin_group =
+            origin_release_group.filter(|group| !is_invalid_anime_release_group(group));
+        meta.resource_team = matched_team.or(preferred_leading).or(filtered_origin_group);
         meta.customization =
             match_customization(&original_title, options.customization_regex.as_ref());
         let mut sources = VideoState::default();
@@ -780,6 +934,9 @@ fn parse_anime(
         }
         if !sources.source.is_empty() {
             meta.resource_type = Some(sources.source.join(" "));
+        }
+        if meta.resource_type.is_none() {
+            meta.resource_type = extract_anime_resource_type(&original_title);
         }
         meta.video_encode = first_element(elements, Category::VideoTerm);
         if meta
@@ -808,9 +965,19 @@ fn parse_anime(
         }
         init_anime_fps(&mut meta, &original_title);
         let org_string = meta.org_string.clone().unwrap_or_default();
-        init_subtitle(&mut meta, &org_string, SubtitleSeasonGuard::default());
+        init_subtitle(
+            &mut meta,
+            &org_string,
+            SubtitleSeasonGuard::default(),
+            None,
+            false,
+        );
         if let Some(subtitle) = subtitle {
             init_description(&mut meta, subtitle, subtitle_guard);
+        }
+        let decimal_ints = extract_decimal_episode_ints(&original_title);
+        if !decimal_ints.is_empty() {
+            sanitize_decimal_episode(&mut meta, &original_title, &decimal_ints);
         }
     }
     if meta.media_type == MEDIA_TYPE_UNKNOWN && meta_name(&meta).is_none() {
@@ -939,8 +1106,29 @@ fn base_meta(kind: &str, title: &str, subtitle: Option<&str>, isfile: bool) -> M
     }
 }
 
+/// 判断前导零词元是否为片名组成部分。
+///
+/// 仅当词元是单个 "0"、前一个词元不是纯数字、且后面紧跟季、集或年份标记时成立，
+/// 用于保留 "Show 0" 这类编号续作，同时继续过滤 "2.0" 这类音轨分数。
+fn is_zero_title_token(token: &str, tokens: &TokenCursor) -> bool {
+    if token != "0" {
+        return false;
+    }
+    if tokens
+        .prev()
+        .is_some_and(|previous| previous.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return false;
+    }
+    tokens.cur().is_some_and(|next| {
+        SEASON_PATTERN.is_match(&next)
+            || EPISODE_PATTERN.is_match(&next)
+            || (next.len() == 4 && next.chars().all(|ch| ch.is_ascii_digit()))
+    })
+}
+
 /// 处理普通影视标题名称字段；已识别的文件后缀由完整入口在分词前统一剥离。
-fn init_name(meta: &mut MetaResult, state: &mut VideoState, token: &str) {
+fn init_name(meta: &mut MetaResult, state: &mut VideoState, token: &str, tokens: &TokenCursor) {
     if token.is_empty() {
         return;
     }
@@ -999,7 +1187,8 @@ fn init_name(meta: &mut MetaResult, state: &mut VideoState, token: &str) {
             return;
         }
         if meta_name(meta).is_some() {
-            if token.starts_with('0') {
+            // 单个 "0" 后接季、集或年份标记时属于片名，其余前导零词元仍按噪声丢弃
+            if token.starts_with('0') && !is_zero_title_token(token, tokens) {
                 return;
             }
             if token.chars().all(|ch| ch.is_ascii_digit())
@@ -1204,13 +1393,30 @@ fn init_season(meta: &mut MetaResult, state: &mut VideoState, token: &str, isfil
 }
 
 /// 识别集。
-fn init_episode(meta: &mut MetaResult, state: &mut VideoState, token: &str, isfile: bool) {
+fn init_episode(
+    meta: &mut MetaResult,
+    state: &mut VideoState,
+    token: &str,
+    tokens: &TokenCursor,
+    original_title: &str,
+    isfile: bool,
+) {
+    if is_crc32_token(token) {
+        return;
+    }
     let mut captures = EPISODE_PATTERN.captures_iter(token).peekable();
     if captures.peek().is_some() {
         state.last_token_type = "episode".to_string();
         state.continue_flag = false;
         state.stop_name_flag = true;
         meta.media_type = MEDIA_TYPE_TV.to_string();
+        // 仅当后续词元完整匹配显式季集格式时，才覆盖此前由片名裸数字启发式暂猜的集号。
+        if state.bare_digit_episode && EXPLICIT_EPISODE_OVERRIDE_RE.is_match(token) {
+            meta.begin_episode = None;
+            meta.end_episode = None;
+            meta.total_episode = 0;
+            state.bare_digit_episode = false;
+        }
         for cap in captures {
             let value = (1..=4).find_map(|index| {
                 cap.get(index)
@@ -1221,11 +1427,13 @@ fn init_episode(meta: &mut MetaResult, state: &mut VideoState, token: &str, isfi
                     meta.begin_episode = Some(episode);
                     meta.total_episode = 1;
                 } else if episode > meta.begin_episode.unwrap_or_default() {
+                    let begin = meta.begin_episode.unwrap_or_default();
                     meta.end_episode = Some(episode);
-                    meta.total_episode = meta.end_episode.unwrap_or_default()
-                        - meta.begin_episode.unwrap_or_default()
-                        + 1;
-                    if isfile && meta.total_episode > 2 {
+                    meta.total_episode = episode - begin + 1;
+                    if isfile
+                        && meta.total_episode > 2
+                        && !has_explicit_episode_range(original_title, begin, episode)
+                    {
                         meta.end_episode = None;
                         meta.total_episode = 1;
                     }
@@ -1234,33 +1442,61 @@ fn init_episode(meta: &mut MetaResult, state: &mut VideoState, token: &str, isfi
         }
     } else if token.chars().all(|ch| ch.is_ascii_digit()) {
         let value = token.parse::<i64>().ok();
+        let next_token = tokens.cur();
+        if is_audio_channel_digit(token, next_token.as_deref(), original_title) {
+            return;
+        }
+        if let Some(ep_val) = value {
+            if RESOLUTION_EPISODE_NUMS.contains(&ep_val)
+                && (next_token.as_deref().is_some_and(|next| {
+                    next.eq_ignore_ascii_case("p") || next.eq_ignore_ascii_case("i")
+                }) || is_resolution_token_in_title(original_title, ep_val))
+            {
+                return;
+            }
+        }
         if meta.begin_episode.is_some()
             && meta.end_episode.is_none()
             && token.len() < 5
             && value.unwrap_or_default() > meta.begin_episode.unwrap_or_default()
             && state.last_token_type == "episode"
         {
+            let begin = meta.begin_episode.unwrap_or_default();
+            let end = value.unwrap_or_default();
             meta.end_episode = value;
-            meta.total_episode =
-                meta.end_episode.unwrap_or_default() - meta.begin_episode.unwrap_or_default() + 1;
-            if isfile && meta.total_episode > 2 {
+            meta.total_episode = end - begin + 1;
+            if isfile
+                && meta.total_episode > 2
+                && !has_explicit_episode_range(original_title, begin, end)
+            {
                 meta.end_episode = None;
                 meta.total_episode = 1;
             }
             state.continue_flag = false;
             meta.media_type = MEDIA_TYPE_TV.to_string();
-        } else if (meta.begin_episode.is_none()
+        } else if meta.begin_episode.is_none()
             && token.len() > 1
             && token.len() < 4
             && state.last_token_type != "year"
             && state.last_token_type != "videoencode"
-            && token != state.unknown_name_str)
-            || (state.last_token_type == "EPISODE"
-                && meta.begin_episode.is_none()
-                && token.len() < 5)
+            && token != state.unknown_name_str
         {
             meta.begin_episode = value;
             meta.total_episode = 1;
+            // 记录该起始集号来自无前导标记的裸数字猜测，允许被后续显式 SxxEyy 覆盖。
+            state.bare_digit_episode = true;
+            state.last_token_type = "episode".to_string();
+            state.continue_flag = false;
+            state.stop_name_flag = true;
+            meta.media_type = MEDIA_TYPE_TV.to_string();
+        } else if state.last_token_type == "EPISODE"
+            && meta.begin_episode.is_none()
+            && token.len() < 5
+        {
+            meta.begin_episode = value;
+            meta.total_episode = 1;
+            // 紧随 EPISODE 标记词的数字属于显式声明集号，不应被视为启发式猜测。
+            state.bare_digit_episode = false;
             state.last_token_type = "episode".to_string();
             state.continue_flag = false;
             state.stop_name_flag = true;
@@ -1333,6 +1569,46 @@ fn init_resource_type(meta: &mut MetaResult, state: &mut VideoState, token: &str
         state.continue_flag = false;
         return;
     }
+    if upper == "VISION" && state.last_token_type == "effect" && state.last_token == "DOLBY" {
+        if state
+            .effect
+            .last()
+            .is_some_and(|item| item.eq_ignore_ascii_case("DOLBY"))
+        {
+            state.effect.pop();
+        }
+        if !state
+            .effect
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case("Dolby Vision"))
+        {
+            state.effect.push("Dolby Vision".to_string());
+        }
+        state.last_token = "DOLBY VISION".to_string();
+        state.continue_flag = false;
+        state.stop_name_flag = true;
+        return;
+    }
+    if upper == "VIVID" && state.last_token_type == "effect" && state.last_token == "HDR" {
+        if state
+            .effect
+            .last()
+            .is_some_and(|item| item.eq_ignore_ascii_case("HDR"))
+        {
+            state.effect.pop();
+        }
+        if !state
+            .effect
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case("HDRVivid"))
+        {
+            state.effect.push("HDRVivid".to_string());
+        }
+        state.last_token = "HDRVIVID".to_string();
+        state.continue_flag = false;
+        state.stop_name_flag = true;
+        return;
+    }
     if let Some(cap) = SOURCE_PATTERN.captures(token) {
         state.last_token_type = "source".to_string();
         state.continue_flag = false;
@@ -1345,8 +1621,19 @@ fn init_resource_type(meta: &mut MetaResult, state: &mut VideoState, token: &str
         state.last_token_type = "effect".to_string();
         state.continue_flag = false;
         state.stop_name_flag = true;
-        if let Some(effect) = cap.get(1).map(|item| item.as_str().to_string()) {
-            if !state.effect.contains(&effect) {
+        if let Some(raw_effect) = cap.get(1).map(|item| item.as_str()) {
+            let effect = if raw_effect.eq_ignore_ascii_case("DOLBYVISION") {
+                "Dolby Vision".to_string()
+            } else if raw_effect.eq_ignore_ascii_case("HDRVIVID") {
+                "HDRVivid".to_string()
+            } else {
+                raw_effect.to_string()
+            };
+            if !state
+                .effect
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(&effect))
+            {
                 state.effect.push(effect.clone());
             }
             state.last_token = effect.to_uppercase();
@@ -1354,7 +1641,49 @@ fn init_resource_type(meta: &mut MetaResult, state: &mut VideoState, token: &str
     }
 }
 
-/// 识别流媒体平台。
+/// 校验单个流媒体平台候选词，避免普通英文词（It/Free/Play）或音频词（MA 5.1）误匹配。
+fn is_valid_single_platform_token(
+    token: &str,
+    prev_token: Option<&str>,
+    next_token: Option<&str>,
+) -> bool {
+    let upper = token.to_ascii_uppercase();
+    if upper == "IT" && token != "iT" {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "AS" | "MA"
+            | "CC"
+            | "SE"
+            | "AO"
+            | "FREE"
+            | "PLAY"
+            | "NOW"
+            | "LIFE"
+            | "FOOD"
+            | "STAN"
+            | "TEN"
+    ) && token != upper
+    {
+        return false;
+    }
+    if upper == "MA" {
+        if prev_token.is_some_and(|prev| {
+            matches!(prev.to_ascii_uppercase().as_str(), "HD" | "DTS" | "DTSHD")
+        }) {
+            return false;
+        }
+        if next_token
+            .is_some_and(|next| !next.is_empty() && next.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 识别流媒体平台（仅在进入元数据区且紧邻 WEB-DL/WEBRip 之前触发）。
 fn init_web_source(
     meta: &mut MetaResult,
     state: &mut VideoState,
@@ -1362,53 +1691,69 @@ fn init_web_source(
     tokens: &mut TokenCursor,
     streaming_platforms: &HashMap<String, String>,
 ) {
-    if meta_name(meta).is_none() {
+    if meta_name(meta).is_none() || meta.web_source.is_some() {
         return;
     }
-    let mut platform_name = streaming_platforms.get(&token.to_uppercase()).cloned();
-    let mut query_range = 1usize;
-    let prev_token = state
-        .index
-        .checked_sub(2)
-        .and_then(|idx| tokens.tokens.get(idx))
-        .cloned();
-    let next_token = tokens.peek();
-    if platform_name.is_none() {
-        for (adjacent, is_next) in [(prev_token, false), (next_token, true)] {
-            let Some(adjacent) = adjacent else {
-                continue;
-            };
-            for separator in [" ", "-"] {
-                let combined = if is_next {
-                    format!("{token}{separator}{adjacent}")
-                } else {
-                    format!("{adjacent}{separator}{token}")
-                };
-                if let Some(name) = streaming_platforms.get(&combined.to_uppercase()) {
-                    platform_name = Some(name.clone());
-                    query_range = 2;
-                    if is_next {
-                        tokens.get_next();
-                    }
-                    break;
-                }
-            }
+    if !state.stop_name_flag
+        && meta.year.is_none()
+        && meta.resource_pix.is_none()
+        && meta.resource_type.is_none()
+        && state.source.is_empty()
+        && meta.begin_season.is_none()
+        && meta.begin_episode.is_none()
+    {
+        return;
+    }
+
+    let current_idx = tokens.index.saturating_sub(1);
+    let prev_token = tokens.prev();
+    let next_token = tokens.cur();
+    let is_followed_by_web = |after_idx: usize| -> bool {
+        tokens.tokens.get(after_idx).is_some_and(|item| {
+            matches!(
+                item.to_ascii_uppercase().as_str(),
+                "WEB" | "WEBDL" | "WEBRIP"
+            )
+        })
+    };
+
+    if is_valid_single_platform_token(token, prev_token.as_deref(), next_token.as_deref())
+        && is_followed_by_web(current_idx + 1)
+    {
+        if let Some(name) = streaming_platforms.get(&token.to_uppercase()) {
+            meta.web_source = Some(name.clone());
+            state.continue_flag = false;
+            return;
         }
     }
-    let Some(platform_name) = platform_name else {
-        return;
-    };
-    let match_start = state.index.saturating_sub(query_range);
-    let match_end = state.index.saturating_sub(1);
-    let start = match_start.saturating_sub(query_range);
-    let end = usize::min(tokens.tokens.len(), match_end + 1 + query_range);
-    let web_tokens = ["WEB", "DL", "WEBDL", "WEBRIP"];
-    if tokens.tokens[start..end]
-        .iter()
-        .any(|item| web_tokens.contains(&item.to_uppercase().as_str()))
-    {
-        meta.web_source = Some(platform_name);
-        state.continue_flag = false;
+
+    for (adjacent, is_next) in [(prev_token, false), (next_token, true)] {
+        let Some(adjacent) = adjacent else {
+            continue;
+        };
+        let after_idx = if is_next {
+            current_idx + 2
+        } else {
+            current_idx + 1
+        };
+        if !is_followed_by_web(after_idx) {
+            continue;
+        }
+        for separator in [" ", "-"] {
+            let combined = if is_next {
+                format!("{token}{separator}{adjacent}")
+            } else {
+                format!("{adjacent}{separator}{token}")
+            };
+            if let Some(name) = streaming_platforms.get(&combined.to_uppercase()) {
+                meta.web_source = Some(name.clone());
+                if is_next {
+                    tokens.get_next();
+                }
+                state.continue_flag = false;
+                return;
+            }
+        }
     }
 }
 
@@ -1615,6 +1960,48 @@ fn extract_quick_title_season(title: &str) -> Option<i64> {
         .and_then(|item| cn_number_to_i64(item.as_str()))
 }
 
+/// 判断副标题别名片段中的「第N期」是否代表番剧季号而非综艺单期集数。
+fn is_japanese_season_period(
+    alias_text: &str,
+    period_begin: Option<i64>,
+    header_seasons: Option<&std::collections::HashSet<i64>>,
+) -> bool {
+    let Some(begin) = period_begin else {
+        return false;
+    };
+    if !(0..=100).contains(&begin) {
+        return false;
+    }
+    if JAPANESE_KANA_RE.is_match(alias_text) {
+        return true;
+    }
+    if header_seasons.is_some_and(|seasons| seasons.contains(&begin))
+        && !SUBTITLE_SEASON_RE.is_match(alias_text)
+    {
+        return true;
+    }
+    false
+}
+
+/// 判断同一副标题平行片段组内是否包含明确集/话/幕或显式集数范围（排除仅含「期」的片段）。
+fn header_has_explicit_episode_without_period(aliases: &[&str]) -> bool {
+    for alias in aliases {
+        let padded = format!(" {alias} ");
+        for cap in SUBTITLE_EPISODE_RE.captures_iter(&padded) {
+            if cap.get(3).is_some_and(|m| m.as_str() != "期") {
+                return true;
+            }
+        }
+        if TITLE_EPISODE_RE.is_match(&padded)
+            || SUBTITLE_EPISODE_RANGE_FIN_RE.is_match(&padded)
+            || SUBTITLE_BRACKET_EPISODE_RANGE_RE.is_match(&padded)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 只读取副标题中的资源信息，剧情、计划和关联资源不参与季集识别。
 fn init_description(meta: &mut MetaResult, description: &str, guard: SubtitleSeasonGuard) {
     for section in description.split(['|', '｜', '\n']) {
@@ -1622,16 +2009,43 @@ fn init_description(meta: &mut MetaResult, description: &str, guard: SubtitleSea
             .split(section)
             .next()
             .unwrap_or_default();
-        for alias in header.split('/') {
-            if !DESCRIPTION_NOISE_RE.is_match(alias) {
-                init_subtitle(meta, alias, guard);
+        let valid_aliases = header
+            .split('/')
+            .filter(|alias| !DESCRIPTION_NOISE_RE.is_match(alias))
+            .collect::<Vec<_>>();
+        let mut header_seasons = std::collections::HashSet::new();
+        for alias in &valid_aliases {
+            let padded = format!(" {alias} ");
+            if let Some(cap) = SUBTITLE_SEASON_RE.captures(&padded) {
+                if let Some(season_num) = cap.get(1).and_then(|m| cn_number_to_i64(m.as_str())) {
+                    if (0..=100).contains(&season_num) {
+                        header_seasons.insert(season_num);
+                    }
+                }
             }
+        }
+        let defer_period_episode =
+            valid_aliases.len() > 1 && header_has_explicit_episode_without_period(&valid_aliases);
+        for alias in valid_aliases {
+            init_subtitle(
+                meta,
+                alias,
+                guard,
+                Some(&header_seasons),
+                defer_period_episode,
+            );
         }
     }
 }
 
 /// 副标题只能补充缺失字段，不能把标题的单集扩展为整季范围。
-fn init_subtitle(meta: &mut MetaResult, title_text: &str, guard: SubtitleSeasonGuard) {
+fn init_subtitle(
+    meta: &mut MetaResult,
+    title_text: &str,
+    guard: SubtitleSeasonGuard,
+    header_seasons: Option<&std::collections::HashSet<i64>>,
+    defer_period_episode: bool,
+) {
     if title_text.is_empty() {
         return;
     }
@@ -1656,6 +2070,40 @@ fn init_subtitle(meta: &mut MetaResult, title_text: &str, guard: SubtitleSeasonG
             meta.media_type = MEDIA_TYPE_TV.to_string();
             meta.subtitle_flag = true;
         }
+    } else if let Some(cap) = SUBTITLE_JP_SEASON_PERIOD_RE.captures(&title_text) {
+        let jp_begin = cap.get(1).and_then(|m| cn_number_to_i64(m.as_str()));
+        let jp_end = cap.get(2).and_then(|m| cn_number_to_i64(m.as_str()));
+        if is_japanese_season_period(&title_text, jp_begin, header_seasons) {
+            let Some(begin) = jp_begin else { return };
+            if jp_end.is_some_and(|end| end < begin || end > 100) {
+                return;
+            }
+            if meta.begin_season.is_some_and(|season| {
+                season != begin && !guard.offset_applied && guard.origin_season != Some(begin)
+            }) {
+                return;
+            }
+            if meta.begin_season.is_none() {
+                meta.begin_season = Some(begin);
+                meta.end_season = jp_end;
+                meta.total_season = jp_end.map_or(1, |end| end - begin + 1);
+                meta.media_type = MEDIA_TYPE_TV.to_string();
+                meta.subtitle_flag = true;
+            }
+        } else if let Some(cap) = SUBTITLE_SEASON_ALL_RE.captures(&title_text) {
+            if let Some(total) = cap.get(1).and_then(|m| cn_number_to_i64(m.as_str())) {
+                if (1..=100).contains(&total)
+                    && meta.begin_season.is_none()
+                    && meta.begin_episode.is_none()
+                {
+                    meta.begin_season = Some(1);
+                    meta.end_season = Some(total);
+                    meta.total_season = total;
+                    meta.media_type = MEDIA_TYPE_TV.to_string();
+                    meta.subtitle_flag = true;
+                }
+            }
+        }
     } else if let Some(cap) = SUBTITLE_SEASON_ALL_RE.captures(&title_text) {
         if let Some(total) = cap.get(1).and_then(|m| cn_number_to_i64(m.as_str())) {
             if (1..=100).contains(&total)
@@ -1669,6 +2117,11 @@ fn init_subtitle(meta: &mut MetaResult, title_text: &str, guard: SubtitleSeasonG
                 meta.subtitle_flag = true;
             }
         }
+    } else if SUBTITLE_FINAL_SEASON_RE.is_match(&title_text)
+        && meta.media_type == MEDIA_TYPE_UNKNOWN
+    {
+        meta.media_type = MEDIA_TYPE_TV.to_string();
+        meta.subtitle_flag = true;
     }
     if meta.begin_episode.is_some() || meta.total_episode > 0 {
         return;
@@ -1680,10 +2133,23 @@ fn init_subtitle(meta: &mut MetaResult, title_text: &str, guard: SubtitleSeasonG
         let begin = cap.get(1).and_then(|m| cn_number_to_i64(m.as_str()));
         let end = cap.get(2).and_then(|m| cn_number_to_i64(m.as_str()));
         if let Some(begin) = begin {
-            if begin >= 10000 || end.is_some_and(|end| begin < 1 || end < begin || end >= 10000) {
+            if !(0..10000).contains(&begin)
+                || end.is_some_and(|end| begin < 1 || end < begin || end >= 10000)
+            {
                 continue;
             }
-            let priority = i32::from(cap.get(3).is_some_and(|m| m.as_str() == "期"));
+            let is_period = cap.get(3).is_some_and(|m| m.as_str() == "期");
+            if is_period {
+                if defer_period_episode {
+                    continue;
+                }
+                if end.is_none()
+                    && is_japanese_season_period(&title_text, Some(begin), header_seasons)
+                {
+                    continue;
+                }
+            }
+            let priority = i32::from(is_period);
             candidates.push((
                 priority,
                 cap.get(0).unwrap().start(),
@@ -1703,6 +2169,21 @@ fn init_subtitle(meta: &mut MetaResult, title_text: &str, guard: SubtitleSeasonG
         let end = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
         if let (Some(begin), Some(end)) = (begin, end) {
             if begin >= 1 && end >= begin && end < 10000 && !(begin >= 1900 && end <= 2155) {
+                candidates.push((
+                    0,
+                    cap.get(0).unwrap().start(),
+                    Some(begin),
+                    Some(end),
+                    end - begin + 1,
+                ));
+            }
+        }
+    }
+    for cap in SUBTITLE_BRACKET_EPISODE_RANGE_RE.captures_iter(&title_text) {
+        let begin = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
+        let end = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+        if let (Some(begin), Some(end)) = (begin, end) {
+            if begin >= 1 && end > begin && end < 10000 && !(begin >= 1900 && end <= 2155) {
                 candidates.push((
                     0,
                     cap.get(0).unwrap().start(),
@@ -1855,12 +2336,16 @@ fn prepare_anime_title(title: &str) -> String {
             title = title[..index].to_string();
         }
     }
-    let first_item = title.split(']').next().unwrap_or_default();
-    if !first_item.is_empty() && ANIME_CATEGORY_RE.is_match(first_item) {
-        title = ANIME_PREPARE_CATEGORY_PREFIX_RE
-            .replace_all(&title, "")
-            .trim()
-            .to_string();
+    if let Some(rest) = title.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let first_item = &rest[..end];
+            if !first_item.is_empty() && ANIME_CATEGORY_RE.is_match(first_item) {
+                title = ANIME_PREPARE_CATEGORY_PREFIX_RE
+                    .replace_all(&title, "")
+                    .trim()
+                    .to_string();
+            }
+        }
     }
     title = strip_file_size(&title);
     title = ANIME_PREPARE_TV_RE.replace_all(&title, "[$1").to_string();
@@ -1914,6 +2399,223 @@ fn prepare_anime_title(title: &str) -> String {
         return prepared;
     }
     title
+}
+
+/// 保护句首小数片名（如 2.5 Dimensional Seduction）或带横杠纯数字片名（如 86 - Eighty Six）。
+fn protect_leading_numeric_anime_title(title: &str) -> (String, Option<String>) {
+    for pattern in [&*LEADING_DECIMAL_TITLE_RE, &*LEADING_DASH_NUM_TITLE_RE] {
+        if let Some(cap) = pattern.captures(title) {
+            if let (Some(full), Some(prefix), Some(num)) =
+                (cap.get(0), cap.name("prefix"), cap.name("num"))
+            {
+                let protected = format!(
+                    "{}{}{}",
+                    prefix.as_str(),
+                    TITLE_NUM_PLACEHOLDER,
+                    &title[full.end()..]
+                );
+                return (protected, Some(num.as_str().to_string()));
+            }
+        }
+    }
+    (title.to_string(), None)
+}
+
+/// 还原临时替换的句首数字/小数片名占位符（大小写不敏感）。
+fn restore_leading_numeric_token(value: &str, num_token: Option<&str>) -> String {
+    let Some(num_token) = num_token else {
+        return value.to_string();
+    };
+    let lower_val = value.to_ascii_lowercase();
+    let needle = TITLE_NUM_PLACEHOLDER.to_ascii_lowercase();
+    if let Some(pos) = lower_val.find(&needle) {
+        let mut out = String::with_capacity(value.len());
+        out.push_str(&value[..pos]);
+        out.push_str(num_token);
+        out.push_str(&value[pos + needle.len()..]);
+        out
+    } else {
+        value.to_string()
+    }
+}
+
+/// 判断候选动漫片名是否有效（排除空串、纯数字、集数区间、字幕/分类/技术标签与已识别发布组）。
+fn is_valid_anime_title_candidate(
+    candidate: &str,
+    origin_release_group: Option<&str>,
+    matched_release_group: Option<&str>,
+) -> bool {
+    let text = candidate.trim();
+    if text.is_empty()
+        || ["CHS&CHT", "MP4", "GB MP4", "WEB-DL"].contains(&text)
+        || text.chars().all(|ch| ch.is_ascii_digit())
+        || BRACKET_EPISODE_ONLY_RE.is_match(text)
+        || is_likely_subtitle_label(text)
+        || is_invalid_anime_release_group(text)
+    {
+        return false;
+    }
+    if origin_release_group.is_some_and(|rg| text.eq_ignore_ascii_case(rg)) {
+        return false;
+    }
+    if matched_release_group.is_some_and(|rg| {
+        rg.split(['@', '&'])
+            .map(str::trim)
+            .any(|member| !member.is_empty() && text.eq_ignore_ascii_case(member))
+    }) {
+        return false;
+    }
+    true
+}
+
+/// 判断原标题中是否存在显式连字符/波浪号集数区间（如 S01E01-E03、S01E01-03）。
+fn has_explicit_episode_range(title: &str, begin: i64, end: i64) -> bool {
+    for cap in EXPLICIT_EPISODE_RANGE_RE.captures_iter(title) {
+        let ep1 = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
+        let ep2 = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+        if ep1 == Some(begin) && ep2 == Some(end) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断数字是否为 5.1/7.1/2.0 等声道标记而非集号。
+fn is_audio_channel_digit(token: &str, next_token: Option<&str>, original_title: &str) -> bool {
+    if !matches!(token, "2" | "5" | "6" | "7") {
+        return false;
+    }
+    let Some(next) = next_token else {
+        return false;
+    };
+    if !matches!(next, "0" | "1") {
+        return false;
+    }
+    let needle = format!("{token}.{next}");
+    for (idx, _) in original_title.match_indices(&needle) {
+        let prev_ok = idx == 0
+            || !original_title[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_digit());
+        let after_idx = idx + needle.len();
+        let next_ok = after_idx >= original_title.len()
+            || !original_title[after_idx..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit());
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断数值是否来源于标题中的分辨率标记（如 2160p/1080p）而非真实集号。
+fn is_resolution_token_in_title(title: &str, value: i64) -> bool {
+    if !RESOLUTION_EPISODE_NUMS.contains(&value) {
+        return false;
+    }
+    let num_str = value.to_string();
+    let lower = title.to_ascii_lowercase();
+    for suffix in ['p', 'i'] {
+        let needle = format!("{num_str}{suffix}");
+        for (idx, _) in lower.match_indices(&needle) {
+            let prev_ok = idx == 0
+                || !lower[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            let after_idx = idx + needle.len();
+            let next_ok = after_idx >= lower.len()
+                || !lower[after_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 提取标题中所有小数集/总集篇标记的整数部分集合。
+fn extract_decimal_episode_ints(title: &str) -> Vec<i64> {
+    let mut values = Vec::new();
+    for cap in DECIMAL_EPISODE_RE.captures_iter(title) {
+        let ep_text = cap
+            .name("ep_explicit")
+            .or_else(|| cap.name("ep_dash"))
+            .or_else(|| cap.name("ep_cn"))
+            .map(|m| m.as_str());
+        if let Some(num) = ep_text.and_then(|s| s.parse::<i64>().ok()) {
+            if !values.contains(&num) {
+                values.push(num);
+            }
+        }
+    }
+    values
+}
+
+/// 剥离小数集标记后，判断标题是否仍存在对应的正片整数集号。
+fn has_integer_episode_outside_decimal(title: &str, episode: i64) -> bool {
+    let stripped = DECIMAL_EPISODE_RE.replace_all(title, " ");
+    let pattern = format!(
+        r"(?i)(?:(?<![A-Za-z0-9])(?:S\d{{1,2}}\s*)?EP?|(?<=[\s])-\s*|(?<=[\[【])|第\s*)0*{episode}(?=$|[\s._\-\]】)）集话話期vV])"
+    );
+    Regex::new(&pattern)
+        .map(|re| re.is_match(&stripped))
+        .unwrap_or(false)
+}
+
+/// 拦截小数集被截断冒充正片整数集。
+fn sanitize_decimal_episode(meta: &mut MetaResult, original_title: &str, decimal_ints: &[i64]) {
+    if let Some(begin_ep) = meta.begin_episode {
+        if decimal_ints.contains(&begin_ep)
+            && meta.end_episode.is_none()
+            && !has_integer_episode_outside_decimal(original_title, begin_ep)
+        {
+            meta.begin_episode = None;
+            meta.end_episode = None;
+            meta.total_episode = 0;
+        }
+    }
+}
+
+/// 提取方括号内的非年份集数范围（支持千集 [1001-1150] 与 [1-12合集+OVA]）。
+fn extract_bracket_episode_pack(title: &str) -> Option<(i64, i64)> {
+    for cap in BRACKET_EPISODE_PACK_RE.captures_iter(title) {
+        let begin_ep = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
+        let end_ep = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+        if let (Some(begin_ep), Some(end_ep)) = (begin_ep, end_ep) {
+            if begin_ep >= 1
+                && end_ep > begin_ep
+                && end_ep < 10000
+                && !(begin_ep >= 1900 && end_ep <= 2155)
+            {
+                return Some((begin_ep, end_ep));
+            }
+        }
+    }
+    None
+}
+
+/// 判断标题是否为带跨年份区间与三部曲/合集关键词的电影合集。
+fn is_movie_year_range_collection(title: &str) -> bool {
+    if EXPLICIT_TV_MARKER_RE.is_match(title) || !MOVIE_COLLECTION_WORD_RE.is_match(title) {
+        return false;
+    }
+    for cap in YEAR_RANGE_RE.captures_iter(title) {
+        let start_year = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+        let end_year = cap.get(3).and_then(|m| m.as_str().parse::<i64>().ok());
+        if let (Some(start), Some(end)) = (start_year, end_year) {
+            if (1900..=2099).contains(&start) && start < end && end <= 2099 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 判断动漫名是否需要二次解析。
@@ -2003,15 +2705,23 @@ fn split_anime_name(meta: &mut MetaResult, name: &str, original_title: &str, pre
     }
     if split_flag {
         let mut lastword_type = "";
-        for mut word in name.split_whitespace().map(str::to_string) {
-            if word.is_empty() {
-                continue;
-            }
-            if word.ends_with(']') {
-                word.pop();
-            }
+        let words = name
+            .split_whitespace()
+            .filter(|w| !w.is_empty())
+            .map(|w| w.strip_suffix(']').unwrap_or(w).to_string())
+            .collect::<Vec<_>>();
+        for (index, word) in words.iter().enumerate() {
             if word.chars().all(|ch| ch.is_ascii_digit()) {
-                if lastword_type == "cn" {
+                if index == words.len() - 1
+                    && words.len() > 1
+                    && word.len() == 4
+                    && word
+                        .parse::<i64>()
+                        .is_ok_and(|val| (1900..=2099).contains(&val))
+                    && meta.year.is_none()
+                {
+                    meta.year = Some(word.clone());
+                } else if lastword_type == "cn" {
                     meta.cn_name = Some(format!(
                         "{} {}",
                         meta.cn_name.clone().unwrap_or_default(),
@@ -2023,8 +2733,28 @@ fn split_anime_name(meta: &mut MetaResult, name: &str, original_title: &str, pre
                         meta.en_name.clone().unwrap_or_default(),
                         word
                     ));
+                } else {
+                    // 片名首词纯数字（如 91 Days、86 - Eighty Six）按后续词语言归入片名
+                    let next_non_digit = words[index + 1..]
+                        .iter()
+                        .find(|w| !w.chars().all(|ch| ch.is_ascii_digit()) && w.as_str() != "-");
+                    if next_non_digit.is_some_and(|w| is_chinese(w)) {
+                        meta.cn_name = Some(format!(
+                            "{} {}",
+                            meta.cn_name.clone().unwrap_or_default(),
+                            word
+                        ));
+                        lastword_type = "cn";
+                    } else {
+                        meta.en_name = Some(format!(
+                            "{} {}",
+                            meta.en_name.clone().unwrap_or_default(),
+                            word
+                        ));
+                        lastword_type = "en";
+                    }
                 }
-            } else if is_chinese(&word) {
+            } else if is_chinese(word) {
                 meta.cn_name = Some(format!(
                     "{} {}",
                     meta.cn_name.clone().unwrap_or_default(),
@@ -2145,23 +2875,31 @@ fn contains_episode_or_release_label(value: &str) -> bool {
         || ANIME_CATEGORY_LABEL_RE.is_match(value)
 }
 
-/// 清洗动漫英文名，去掉季集和中文片段等非英文标题噪声。
+/// 清洗动漫英文名，去掉季集、特典后缀和中文片段等非英文标题噪声。
 fn clean_anime_en_name(name: &str) -> String {
     let no_season = ANIME_EN_CN_SEASON_RE.replace_all(name, "").to_string();
     let no_cn = CHINESE_CHARS_RE.replace_all(&no_season, " ").to_string();
-    ANIME_NAME_NOSTRING_RE
+    let stripped = ANIME_NAME_NOSTRING_RE
         .replace_all(&no_cn, "")
+        .trim()
+        .to_string();
+    ANIME_TRAILING_EXTRA_RE
+        .replace_all(&stripped, "")
         .trim()
         .to_string()
 }
 
-/// 清洗动漫中文名，保留标题主体并剥离季集信息。
+/// 清洗动漫中文名，保留标题主体并剥离季集和特典信息。
 fn clean_anime_cn_name(name: &str) -> String {
     let Some(keyword) = keyword_from_cn_name(name) else {
         return String::new();
     };
-    ANIME_NAME_NOSTRING_RE
+    let stripped = ANIME_NAME_NOSTRING_RE
         .replace_all(&keyword, "")
+        .trim()
+        .to_string();
+    ANIME_TRAILING_EXTRA_RE
+        .replace_all(&stripped, "")
         .trim()
         .to_string()
 }
@@ -2249,6 +2987,13 @@ fn parse_episode_like_number(value: &str) -> Option<i64> {
     value.parse::<i64>().ok()
 }
 
+/// 判断无后缀文件名是否仅为小数集或 SP/OVA/OAD/NCOP 特典标识。
+fn is_decimal_or_special_file_stem(stem: &str) -> bool {
+    let cleaned = stem.trim();
+    !cleaned.is_empty()
+        && (DECIMAL_ONLY_STEM_RE.is_match(cleaned) || SPECIAL_ONLY_STEM_RE.is_match(cleaned))
+}
+
 /// 根据路径辅助文件名规则判断是否应清空文件名标题。
 fn should_use_parent_title_for_file_stem(
     stem: &str,
@@ -2260,6 +3005,9 @@ fn should_use_parent_title_for_file_stem(
     }
     if file_meta.tmdbid.is_some() || file_meta.doubanid.is_some() || file_meta.media_id.is_some() {
         return false;
+    }
+    if is_decimal_or_special_file_stem(stem) {
+        return true;
     }
     if !PARENT_LATIN_TITLE_RE.is_match(parent_dir_name) {
         return false;
@@ -2278,6 +3026,70 @@ fn clear_parsed_title_for_parent_merge(meta: &mut MetaResult) {
     meta.cn_name = None;
     meta.en_name = None;
     meta.original_name = None;
+}
+
+/// 从动漫标题兜底提取 WEB-DL / WebRip / BDRIP 资源类型。
+fn extract_anime_resource_type(title: &str) -> Option<String> {
+    let cap = ANIME_RESOURCE_TYPE_RE.captures(title)?;
+    let raw = cap.get(1)?.as_str();
+    let compact: String = raw
+        .chars()
+        .filter(|ch| !matches!(ch, ' ' | '.' | '_' | '-'))
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect();
+    match compact.as_str() {
+        "WEBDL" => Some("WEB-DL".to_string()),
+        "WEBRIP" => Some("WebRip".to_string()),
+        "BDRIP" => Some("BDRIP".to_string()),
+        _ => None,
+    }
+}
+
+/// 判断动漫兜底提取的制作组名称是否实为技术、分类、状态或字幕标签。
+fn is_invalid_anime_release_group(candidate: &str) -> bool {
+    let text = candidate.trim();
+    if text.is_empty() || text.chars().all(|ch| ch.is_ascii_digit()) {
+        return true;
+    }
+    if ANIME_INVALID_TEAM_CN_RE.is_match(text) || ANIME_INVALID_TEAM_TECH_TOKEN_RE.is_match(text) {
+        return true;
+    }
+    let parts = text
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '&' | '+' | '_'))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            part.chars().all(|ch| ch.is_ascii_digit())
+                || ANIME_INVALID_TEAM_TECH_TOKEN_RE.is_match(part)
+                || ANIME_INVALID_TEAM_CN_RE.is_match(part)
+        })
+}
+
+/// 若首方括号本身为合法的 <encoder>@<matched_group> 形态，保留完整前缀避免截断悖论。
+fn expand_leading_bracket_at_group(title: &str, matched_group: &str) -> Option<String> {
+    let candidate = FIRST_BRACKET_RE
+        .captures(title.trim())
+        .and_then(|cap| cap.get(1))?
+        .as_str()
+        .trim();
+    let (encoder, group) = candidate.split_once('@')?;
+    let encoder = encoder.trim();
+    let group = group.trim();
+    if encoder.is_empty()
+        || group.is_empty()
+        || encoder.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '@', '&'])
+        || encoder.chars().any(char::is_whitespace)
+        || encoder.eq_ignore_ascii_case(group)
+        || AT_ENCODER_TECH_RE.is_match(encoder)
+    {
+        return None;
+    }
+    let group_matches = matched_group
+        .split(['@', '&'])
+        .map(str::trim)
+        .any(|member| !member.is_empty() && member.eq_ignore_ascii_case(group));
+    group_matches.then(|| format!("{encoder}@{group}"))
 }
 
 /// anitomy-pure 对连续分类方括号可能把第二段识别为发布组；带连接符的首段更接近字幕组命名。
@@ -2359,6 +3171,11 @@ fn merge_meta(target: &mut MetaResult, source: &MetaResult) {
         target.media_id = source.media_id.clone();
     }
     fill_option(&mut target.episode_group, &source.episode_group);
+    for word in &source.apply_words {
+        if !target.apply_words.contains(word) {
+            target.apply_words.push(word.clone());
+        }
+    }
 }
 
 /// 若目标字段为空则使用来源字段。
@@ -2384,6 +3201,14 @@ impl TokenCursor {
         self.tokens.get(self.index).cloned()
     }
 
+    /// 预读上一个已处理词元。
+    fn prev(&self) -> Option<String> {
+        self.index
+            .checked_sub(2)
+            .and_then(|index| self.tokens.get(index))
+            .cloned()
+    }
+
     /// 取出当前 token 并前进。
     fn get_next(&mut self) -> Option<String> {
         let token = self.cur();
@@ -2391,11 +3216,6 @@ impl TokenCursor {
             self.index += 1;
         }
         token
-    }
-
-    /// 预读下一个 token。
-    fn peek(&self) -> Option<String> {
-        self.tokens.get(self.index + 1).cloned()
     }
 }
 
@@ -2449,6 +3269,35 @@ fn strip_file_size(value: &str) -> String {
     FILE_SIZE_RE.replace_all(value, "").to_string()
 }
 
+/// 判断词元是否为同时包含数字与十六进制字母的 8 位 CRC32 校验码。
+fn is_crc32_token(token: &str) -> bool {
+    token.len() == 8
+        && token.chars().all(|ch| ch.is_ascii_hexdigit())
+        && token.chars().any(|ch| ch.is_ascii_digit())
+        && token.chars().any(|ch| ch.is_ascii_alphabetic())
+}
+
+/// 剥离括号内的 8 位十六进制 CRC32 校验码，保留纯数字日期与正常片名。
+fn strip_crc32_checksum(value: &str) -> String {
+    CRC32_BRACKET_RE
+        .replace_all(value, |caps: &Captures<'_>| {
+            let checksum = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .or_else(|| caps.get(3))
+                .map(|item| item.as_str())
+                .unwrap_or_default();
+            if is_crc32_token(checksum) {
+                String::new()
+            } else {
+                caps.get(0)
+                    .map(|item| item.as_str().to_string())
+                    .unwrap_or_default()
+            }
+        })
+        .to_string()
+}
+
 /// 提取视频位深。
 fn extract_video_bit(value: &str) -> Option<String> {
     VIDEO_BIT_RE
@@ -2492,7 +3341,7 @@ pub(super) fn to_title_case(value: &str) -> String {
     result
 }
 
-/// 中文数字转整数，覆盖季集解析常用范围。
+/// 中文数字转整数，覆盖季集解析常用范围；发生整数溢出时返回 None。
 pub(super) fn cn_number_to_i64(value: &str) -> Option<i64> {
     let value = value.trim();
     if value.is_empty() {
@@ -2507,8 +3356,8 @@ pub(super) fn cn_number_to_i64(value: &str) -> Option<i64> {
         let digit = match ch {
             '零' | '〇' => Some(0),
             '一' => Some(1),
-            '二' | '两' => Some(2),
-            '三' => Some(3),
+            '二' | '两' | '兩' | '弐' => Some(2),
+            '三' | '参' => Some(3),
             '四' => Some(4),
             '五' => Some(5),
             '六' => Some(6),
@@ -2516,26 +3365,39 @@ pub(super) fn cn_number_to_i64(value: &str) -> Option<i64> {
             '八' => Some(8),
             '九' => Some(9),
             '十' => {
-                result += if current == 0 { 10 } else { current * 10 };
+                let delta = if current == 0 {
+                    10
+                } else {
+                    current.checked_mul(10)?
+                };
+                result = result.checked_add(delta)?;
                 current = 0;
                 None
             }
             '百' => {
-                result += if current == 0 { 100 } else { current * 100 };
+                let delta = if current == 0 {
+                    100
+                } else {
+                    current.checked_mul(100)?
+                };
+                result = result.checked_add(delta)?;
                 current = 0;
                 None
             }
             _ => return None,
         };
         if let Some(digit) = digit {
-            current = digit;
+            current = current.checked_mul(10)?.checked_add(digit)?;
         }
     }
-    Some(result + current)
+    result.checked_add(current)
 }
 
 /// 小整数转中文数字，供自定义识别词偏移还原中文集数。
 pub(super) fn i64_to_cn_number(value: i64) -> String {
+    if value < 0 {
+        return value.to_string();
+    }
     let digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
     if value < 10 {
         return digits[value as usize].to_string();
@@ -2569,6 +3431,7 @@ fn match_release_group(title: &str, regex: Option<&Regex>) -> Option<String> {
     let regex = regex?;
     let title = format!("{title} ");
     let mut unique = Vec::new();
+    let mut unique_keys = Vec::new();
     let mut search_start = 0;
     while search_start < title.len() {
         let remainder = &title[search_start..];
@@ -2583,7 +3446,9 @@ fn match_release_group(title: &str, regex: Option<&Regex>) -> Option<String> {
         let matched_end = search_start + matched.end();
         if let Some(item) = cap.get(2) {
             let value = item.as_str().to_string();
-            if !unique.contains(&value) {
+            let key = value.to_lowercase();
+            if !unique_keys.contains(&key) {
+                unique_keys.push(key);
                 unique.push(value);
             }
             search_start += item.end();
@@ -2605,26 +3470,136 @@ fn match_release_group(title: &str, regex: Option<&Regex>) -> Option<String> {
     (!unique.is_empty()).then(|| unique.join("@"))
 }
 
-/// 编译发布组匹配正则，随 ParseOptions 缓存复用。
+/// 仅按顶层 `|` 拆分正则分支，保留合法分组与字符类，同时避免未闭合括号吞掉后续分支。
+fn split_top_level_alternation(pattern: &str) -> Vec<&str> {
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' => {
+                // 仅当存在对应闭合 `]` 时才跳过字符类；未闭合 `[` 视为坏字面量，不吞后续 `|`。
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < len {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b']' {
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            b'(' => {
+                // 仅当后续存在匹配的 `)` 时才计入分组深度。
+                let mut j = i + 1;
+                let mut depth = 1usize;
+                let mut in_class = false;
+                while j < len && depth > 0 {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if in_class {
+                        if bytes[j] == b']' {
+                            in_class = false;
+                        }
+                    } else {
+                        match bytes[j] {
+                            b'[' => in_class = true,
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    j += 1;
+                }
+                if depth == 0 {
+                    paren_depth += 1;
+                }
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b'|' if paren_depth == 0 => {
+                parts.push(&pattern[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&pattern[start..]);
+    parts
+}
+
+/// 编译发布组匹配正则，随 ParseOptions 缓存复用；非法条目自动降级为字面量避免连坐。
 pub(super) fn build_release_group_regex(groups: &str) -> Option<Regex> {
     if groups.is_empty() {
         return None;
     }
     let pattern = format!(r"(?i)([-@\[￡【&])((?:{}))($|[@.\s\]\[】&])", groups);
-    Regex::new(&pattern).ok()
+    if let Ok(compiled) = Regex::new(&pattern) {
+        return Some(compiled);
+    }
+    let sanitized = split_top_level_alternation(groups)
+        .into_iter()
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            let probe = format!(r"(?i)(?:{item})");
+            if Regex::new(&probe).is_ok() {
+                item.to_string()
+            } else {
+                regex::escape(item)
+            }
+        })
+        .collect::<Vec<_>>();
+    if sanitized.is_empty() {
+        return None;
+    }
+    let fallback = format!(
+        r"(?i)([-@\[￡【&])((?:{}))($|[@.\s\]\[】&])",
+        sanitized.join("|")
+    );
+    Regex::new(&fallback).ok()
 }
 
-/// 编译自定义占位符匹配正则，随 ParseOptions 缓存复用。
+/// 编译自定义占位符匹配正则，随 ParseOptions 缓存复用；非法条目自动降级为字面量。
 pub(super) fn build_customization_regex(patterns: &[String]) -> Option<Regex> {
     if patterns.is_empty() {
         return None;
     }
-    let pattern = patterns
+    let sanitized = patterns
         .iter()
-        .map(|item| format!("({item})"))
-        .collect::<Vec<_>>()
-        .join("|");
-    Regex::new(&pattern).ok()
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            let probe = format!("({item})");
+            if Regex::new(&probe).is_ok() {
+                probe
+            } else {
+                format!("({})", regex::escape(item))
+            }
+        })
+        .collect::<Vec<_>>();
+    if sanitized.is_empty() {
+        return None;
+    }
+    Regex::new(&sanitized.join("|")).ok()
 }
 
 /// 匹配自定义占位符。
@@ -3179,5 +4154,651 @@ mod tests {
         assert_eq!(with_category.begin_episode, Some(1));
         assert_eq!(with_category.media_type, "电视剧");
         assert_eq!(with_category.resource_team.as_deref(), Some("测试字幕组"));
+    }
+
+    /// 片名结尾紧跟季、集或年份的单个 "0" 应保留，音轨分数中的前导零仍需过滤。
+    #[test]
+    fn preserves_single_zero_title_token_before_markers() {
+        let options = ParseOptions::empty();
+        for title in [
+            "Example.Show.0.S01E15.2018.1080p.BluRay.x265.10bit.FLAC.2.0.2Audio-GROUP",
+            "Example.Show 0 S01E01",
+            "Example.Show.0.2018.1080p.BluRay-GROUP",
+        ] {
+            let parsed = build_meta_info(title, None, &options, false);
+            assert_eq!(
+                parsed.en_name.as_deref(),
+                Some("Example Show 0"),
+                "title: {title}"
+            );
+        }
+
+        for (title, expected) in [
+            (
+                "Example.Movie.2.0.2021.1080p.BluRay.x265-GROUP",
+                "Example Movie 2",
+            ),
+            ("Example.Show.NCED.01.mkv", "Example Show Nced"),
+        ] {
+            let parsed = build_meta_info(title, None, &options, false);
+            assert_eq!(parsed.en_name.as_deref(), Some(expected), "title: {title}");
+        }
+
+        let sequel = build_meta_info(
+            "ID.0.S01E01.2017.1080p.BluRay.x265.10bit.FLAC.2.0-GROUP",
+            None,
+            &options,
+            false,
+        );
+        assert_eq!(sequel.en_name.as_deref(), Some("Id 0"));
+        assert_eq!(sequel.year.as_deref(), Some("2017"));
+        assert_eq!(sequel.begin_season, Some(1));
+        assert_eq!(sequel.begin_episode, Some(1));
+    }
+
+    /// 8 位十六进制 CRC32 校验码不得误触发集数识别，同时保留真实集数与纯数字日期。
+    #[test]
+    fn ignores_crc32_checksum_without_dropping_real_episodes() {
+        use super::MEDIA_TYPE_TV;
+
+        let options = ParseOptions::empty();
+        for title in [
+            "[AI-Raws] 機動戦士ガンダム 第08MS小隊 ノンクレジットOP (BD HEVC 1440x1080 FLAC)[B7858E21].mkv",
+            "[AI-Raws] 機動戦士ガンダム 第08MS小隊 ノンクレジットOP (BD HEVC 1440x1080 FLAC)(B7858E21).mkv",
+            "[AI-Raws] 機動戦士ガンダム 第08MS小隊 ノンクレジットOP (BD HEVC 1440x1080 FLAC)【B7858E21】.mkv",
+            "Show.2026.1080p.BD.FLAC.B7858E21.mkv",
+            "Another.Show.2026.1080p.WEB-DL.[A1F2E005].mkv",
+        ] {
+            let parsed = build_meta_info(title, None, &options, false);
+            assert_eq!(parsed.begin_episode, None, "title: {title}");
+            assert_eq!(parsed.begin_season, None, "title: {title}");
+        }
+
+        let ep = build_meta_info("Show S01E21 [B7858E21].mkv", None, &options, false);
+        assert_eq!(ep.media_type, MEDIA_TYPE_TV);
+        assert_eq!(ep.begin_season, Some(1));
+        assert_eq!(ep.begin_episode, Some(21));
+
+        let dated = build_meta_info(
+            "Movie 2026 (20260101) [A1B2C3D4].mkv",
+            None,
+            &options,
+            false,
+        );
+        assert_eq!(dated.year.as_deref(), Some("2026"));
+        assert_eq!(dated.begin_episode, None);
+    }
+
+    /// 片名中的裸数字被猜测为集号后，后续显式 SxxEyy 必须覆盖前置猜测。
+    #[test]
+    fn explicit_episode_overrides_bare_digit_guess() {
+        let options = ParseOptions::empty();
+        for (title, season, ep, ep_end) in [
+            (
+                "Mobile.Suit.Gundam.00.S01E01.2007.1080p.BluRay.x265.FLAC.2.0-FROGE.mkv",
+                Some(1),
+                Some(1),
+                None,
+            ),
+            (
+                "Mobile.Suit.Gundam.00.S01E25.2007.1080p.BluRay.x265.FLAC.2.0-FROGE.mkv",
+                Some(1),
+                Some(25),
+                None,
+            ),
+            (
+                "Mobile.Suit.Gundam.00.S02E24.2007.1080p.BluRay.x265.FLAC.2.0-FROGE.mkv",
+                Some(2),
+                Some(24),
+                None,
+            ),
+            (
+                "Mobile.Suit.Gundam.00.S01E25.[7CFEE642].mkv",
+                Some(1),
+                Some(25),
+                None,
+            ),
+            (
+                "The.100.S02E05.1080p.WEB-DL.H264.mkv",
+                Some(2),
+                Some(5),
+                None,
+            ),
+            (
+                "Brooklyn.99.S05E12.1080p.WEB-DL.H264.mkv",
+                Some(5),
+                Some(12),
+                None,
+            ),
+            (
+                "地球百子.100.S02E05.1080p.WEB-DL.H264.mkv",
+                Some(2),
+                Some(5),
+                None,
+            ),
+            (
+                "神烦警探.99.S05E12.1080p.WEB-DL.H264.mkv",
+                Some(5),
+                Some(12),
+                None,
+            ),
+            ("Show.00.01.S01E25.1080p.mkv", Some(1), Some(25), None),
+            ("Show.00.S01E01.S01E02.1080p.mkv", Some(1), Some(1), Some(2)),
+            ("Show.01.1080p.WEB-DL.mkv", Some(1), Some(1), None),
+        ] {
+            let parsed = build_meta_info(title, None, &options, false);
+            assert_eq!(parsed.begin_season, season, "title: {title}");
+            assert_eq!(parsed.begin_episode, ep, "title: {title}");
+            assert_eq!(parsed.end_episode, ep_end, "title: {title}");
+        }
+    }
+
+    /// AnimeF@ADE / AnimeS@ADWeb 不得触发分类标签整串抹空，首括号压制者@官组不截断且排除 DIY。
+    #[test]
+    fn animef_and_animes_do_not_trigger_category_wipe_and_preserve_leading_at_group() {
+        let options = ParseOptions::cached(
+            Vec::new(),
+            vec![".mkv".to_string()],
+            r"AD(?:Audio|E(?:book|)|Music|Web)".to_string(),
+            Vec::new(),
+            HashMap::new(),
+        );
+
+        let bracket_tail = build_meta_info(
+            "Witch Hat Atelier - 01 [AnimeF@ADE].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(bracket_tail.en_name.as_deref(), Some("Witch Hat Atelier"));
+        assert_eq!(bracket_tail.begin_episode, Some(1));
+        assert_eq!(bracket_tail.resource_team.as_deref(), Some("ADE"));
+
+        let dash_animef = build_meta_info(
+            "Witch Hat Atelier - 01 - AnimeF@ADE [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dash_animef.en_name.as_deref(), Some("Witch Hat Atelier"));
+        assert_eq!(dash_animef.begin_episode, Some(1));
+        assert_eq!(dash_animef.resource_pix.as_deref(), Some("1080p"));
+        assert_eq!(dash_animef.resource_team.as_deref(), Some("ADE"));
+
+        let dash_animes = build_meta_info(
+            "Shuiro no Kamen - 09 - AnimeS@ADWeb [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dash_animes.en_name.as_deref(), Some("Shuiro No Kamen"));
+        assert_eq!(dash_animes.begin_episode, Some(9));
+        assert_eq!(dash_animes.resource_team.as_deref(), Some("ADWeb"));
+
+        let versioned = build_meta_info(
+            "Witch Hat Atelier - 01v2 1080p WEB-DL-AnimeF@ADE [CHS].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(versioned.en_name.as_deref(), Some("Witch Hat Atelier"));
+        assert_eq!(versioned.begin_episode, Some(1));
+        assert_eq!(versioned.resource_pix.as_deref(), Some("1080p"));
+        assert_eq!(versioned.resource_team.as_deref(), Some("ADE"));
+
+        let leading = build_meta_info(
+            "[AnimeF@ADE] Witch Hat Atelier - 01 [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(leading.en_name.as_deref(), Some("Witch Hat Atelier"));
+        assert_eq!(leading.begin_episode, Some(1));
+        assert_eq!(leading.resource_team.as_deref(), Some("AnimeF@ADE"));
+
+        let leading_diy = build_meta_info(
+            "[DIY@ADE] Witch Hat Atelier - 01 [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(leading_diy.resource_team.as_deref(), Some("ADE"));
+    }
+
+    /// 动漫解析应提取 WEB-DL/BDRIP 且不得把技术/分类/字幕/状态标签误填为制作组。
+    #[test]
+    fn anime_extracts_resource_type_and_filters_invalid_fallback_teams() {
+        let options = ParseOptions::cached(
+            Vec::new(),
+            vec![".mkv".to_string(), ".mp4".to_string()],
+            String::new(),
+            Vec::new(),
+            HashMap::new(),
+        );
+
+        for (title, expected_type, expected_team) in [
+            (
+                "[2026] 某番剧 - 01 [1080P][WEB-DL].mkv",
+                Some("WEB-DL"),
+                None,
+            ),
+            (
+                "[1080P] 某番剧 - 01 [WEB-DL][CHS&CHT].mkv",
+                Some("WEB-DL"),
+                None,
+            ),
+            (
+                "[Team(1)] Special Show - 01 [1080p][WEB-DL][H265].mkv",
+                Some("WEB-DL"),
+                Some("Team(1)"),
+            ),
+            (
+                "[国创连载] 凡人修仙传 第01集 [2160p][WEB-DL][H265].mp4",
+                Some("WEB-DL"),
+                None,
+            ),
+            (
+                "[7月新番] 某番剧 - 01 [1080p][WEB-DL].mkv",
+                Some("WEB-DL"),
+                None,
+            ),
+            (
+                "[完结] 某番剧 - 01 [1080p][WEB-DL].mkv",
+                Some("WEB-DL"),
+                None,
+            ),
+            (
+                "[简繁内封] 某番剧 - 01 [1080p][WEB-DL].mkv",
+                Some("WEB-DL"),
+                None,
+            ),
+            ("[BDRip] 某番剧 - 01 [1080p].mkv", Some("BDRIP"), None),
+        ] {
+            let parsed = build_meta_info(title, None, &options, true);
+            assert_eq!(
+                parsed.resource_type.as_deref(),
+                expected_type,
+                "title: {title}"
+            );
+            assert_eq!(
+                parsed.resource_team.as_deref(),
+                expected_team,
+                "title: {title}"
+            );
+        }
+    }
+
+    /// Dolby Vision 与 HDR Vivid 的所有常见分隔/连写变体应准确归一化。
+    #[test]
+    fn normalizes_dolby_vision_and_hdr_vivid_variants() {
+        let options = ParseOptions::empty();
+        for title in [
+            "Movie.2026.2160p.WEB-DL.Dolby.Vision.H265-ADWeb",
+            "Movie 2026 2160p WEB-DL Dolby Vision H265-ADWeb",
+            "Movie.2026.2160p.WEB-DL.Dolby-Vision.H265-ADWeb",
+            "Movie.2026.2160p.WEB-DL.DolbyVision.H265-ADWeb",
+        ] {
+            let parsed = build_meta_info(title, None, &options, false);
+            assert_eq!(
+                parsed.resource_effect.as_deref(),
+                Some("Dolby Vision"),
+                "title: {title}"
+            );
+        }
+        for title in [
+            "Show.S01E01.2026.2160p.WEB-DL.HDR.Vivid.H265-ADWeb",
+            "Show S01E01 2026 2160p WEB-DL HDR Vivid H265-ADWeb",
+            "Show.S01E01.2026.2160p.WEB-DL.HDR-Vivid.H265-ADWeb",
+            "Show.S01E01.2026.2160p.WEB-DL.HDRVivid.H265-ADWeb",
+        ] {
+            let parsed = build_meta_info(title, None, &options, false);
+            assert_eq!(
+                parsed.resource_effect.as_deref(),
+                Some("HDRVivid"),
+                "title: {title}"
+            );
+        }
+    }
+
+    /// web_source 仅在元数据区紧邻 WEB-DL/WEBRip 前生效，杜绝普通词与音轨/后置标签误匹配。
+    #[test]
+    fn tightens_web_source_matching_against_false_positives() {
+        let platforms = HashMap::from([
+            ("IT".to_string(), "iTunes".to_string()),
+            ("ITUNES".to_string(), "iTunes".to_string()),
+            ("MA".to_string(), "Movies Anywhere".to_string()),
+            ("CC".to_string(), "Comedy Central".to_string()),
+            ("SE".to_string(), "SE".to_string()),
+            ("FREE".to_string(), "Freeform".to_string()),
+            ("PLAY".to_string(), "Google Play".to_string()),
+            ("CORE".to_string(), "Bravia Core".to_string()),
+            ("BRAVIA CORE".to_string(), "Bravia Core".to_string()),
+            ("AO".to_string(), "AnimeOnegai".to_string()),
+            ("NF".to_string(), "Netflix".to_string()),
+        ]);
+        let options = ParseOptions::cached(
+            Vec::new(),
+            vec![".mkv".to_string()],
+            String::new(),
+            Vec::new(),
+            platforms,
+        );
+
+        for false_positive in [
+            "As.We.See.It.WEB-DL.1080p.H264-ADWeb",
+            "Show.S01E01.2026.1080p.WEB-DL.MA.5.1.H264-ADWeb",
+            "Show.S01E01.2026.1080p.WEB-DL.CC.H264-ADWeb",
+            "Show.S01E01.2026.1080p.WEB-DL.SE.H264-ADWeb",
+            "Show.S01E01.2026.1080p.WEB-DL.Free.H264-ADWeb",
+            "Show.S01E01.2026.1080p.WEB-DL.Play.H264-ADWeb",
+            "Show.S01E01.2026.1080p.WEB-DL.Core.H264-ADWeb",
+            "Show.S01E01.2026.1080p.WEB-DL.AO.H264-ADWeb",
+        ] {
+            let parsed = build_meta_info(false_positive, None, &options, false);
+            assert_eq!(parsed.web_source, None, "title: {false_positive}");
+        }
+
+        for (title, expected) in [
+            ("Show.2026.2160p.CORE.WEB-DL.H265-ADWeb", "Bravia Core"),
+            ("Show.2026.2160p.core.WEB-DL.H265-ADWeb", "Bravia Core"),
+            (
+                "Show.2026.2160p.Bravia.Core.WEB-DL.H265-ADWeb",
+                "Bravia Core",
+            ),
+            ("Show.2026.1080p.iT.WEB-DL.H264-ADWeb", "iTunes"),
+            ("Show.2026.1080p.MA.WEB-DL.H264-ADWeb", "Movies Anywhere"),
+            ("Show.2026.1080p.NF.WEB-DL.H264-ADWeb", "Netflix"),
+        ] {
+            let parsed = build_meta_info(title, None, &options, false);
+            assert_eq!(
+                parsed.web_source.as_deref(),
+                Some(expected),
+                "title: {title}"
+            );
+        }
+    }
+
+    /// 制作组去重应忽略大小写消除 ade@ADE，且非法自定义正则自动降级不导致整体失效。
+    #[test]
+    fn release_group_dedup_is_case_insensitive_and_sanitizes_invalid_regex() {
+        let regex = build_release_group_regex(r"AD(?:Audio|E(?:book|)|Music|Web)|Team[Unclosed")
+            .expect("sanitized release group regex");
+        assert_eq!(
+            match_release_group("Foo.Bar-ade.2026.1080p.WEB-DL-AnimeF@ADE", Some(&regex))
+                .as_deref(),
+            Some("ade")
+        );
+        assert_eq!(
+            match_release_group("Movie.2026.1080p.WEB-DL-Team[Unclosed", Some(&regex)).as_deref(),
+            Some("Team[Unclosed")
+        );
+    }
+
+    /// 回归覆盖 P0-2、#6、#12、#13、#17 全部高频缺陷与双端一致性断言。
+    #[test]
+    fn fixes_decimal_numeric_titles_audio_channels_source_ids_specials_and_cn_numbers() {
+        let options = ParseOptions::cached(
+            Vec::new(),
+            vec![".mkv".to_string(), ".mp4".to_string()],
+            r"LoliHouse|AD(?:Audio|E(?:book|)|Music|Web)".to_string(),
+            Vec::new(),
+            HashMap::from([("NF".to_string(), "Netflix".to_string())]),
+        );
+
+        // P0-2：副标题偏移仅执行一次，绝不翻倍
+        let offset_options = ParseOptions::cached(
+            vec!["第 <> 集 >> EP+10".to_string()],
+            vec![".mkv".to_string()],
+            String::new(),
+            Vec::new(),
+            HashMap::new(),
+        );
+        let p02 = build_meta_info(
+            "Show 2024 1080p WEB-DL",
+            Some("某剧 第1集"),
+            &offset_options,
+            true,
+        );
+        assert_eq!(p02.subtitle.as_deref(), Some("某剧 第11集"));
+        assert_eq!(p02.begin_episode, Some(11));
+
+        // #6a：小数片名 2.5 Dimensional Seduction
+        let dec_title = build_meta_info(
+            "2.5 Dimensional Seduction - 01 [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dec_title.media_type, "电视剧");
+        assert_eq!(
+            dec_title.en_name.as_deref(),
+            Some("2.5 Dimensional Seduction")
+        );
+        assert_eq!(dec_title.begin_episode, Some(1));
+
+        // #6b：5.1 声道不吞正片集号，同时保留真正的小数集拦截
+        let audio51 = build_meta_info(
+            "Show.S01E01.5.1.1080p.WEB-DL.DDP5.1.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(audio51.begin_season, Some(1));
+        assert_eq!(audio51.begin_episode, Some(1));
+        assert_eq!(audio51.end_episode, None);
+
+        let decimal_recap =
+            build_meta_info("Show.Name.S01E13.5.1080p.WEB-DL.mkv", None, &options, true);
+        assert_eq!(decimal_recap.begin_season, Some(1));
+        assert_eq!(decimal_recap.begin_episode, None);
+
+        // #6c：数字片名 86 与 91
+        let eighty_six = build_meta_info("86 - Eighty Six - 01 [1080p].mkv", None, &options, true);
+        assert_eq!(eighty_six.en_name.as_deref(), Some("86 - Eighty Six"));
+        assert_eq!(eighty_six.begin_episode, Some(1));
+
+        let ninety_one = build_meta_info("91 Days - 01 [1080p].mkv", None, &options, true);
+        assert_eq!(ninety_one.en_name.as_deref(), Some("91 Days"));
+        assert_eq!(ninety_one.begin_episode, Some(1));
+
+        // #6d：方括号源 ID 不毁短动漫片名 + [doubanid=...] 支持
+        for (title, expected_tmdb, expected_source) in [
+            (
+                "Show [tmdbid=12345] - 01 [1080p].mkv",
+                Some(12345),
+                Some(MediaSource::TheMovieDb),
+            ),
+            (
+                "Show [bangumi=12345] - 01 [1080p].mkv",
+                None,
+                Some(MediaSource::Bangumi),
+            ),
+            (
+                "Show [anilist=12345] - 01 [1080p].mkv",
+                None,
+                Some(MediaSource::AniList),
+            ),
+        ] {
+            let m = build_meta_info(title, None, &options, true);
+            assert_eq!(m.en_name.as_deref(), Some("Show"), "title: {title}");
+            assert_eq!(m.begin_episode, Some(1), "title: {title}");
+            assert_eq!(m.tmdbid, expected_tmdb, "title: {title}");
+            assert_eq!(m.media_source, expected_source, "title: {title}");
+            assert_eq!(m.media_id.as_deref(), Some("12345"), "title: {title}");
+        }
+
+        let douban_title = build_meta_info("Show [doubanid=3541415] S01E01", None, &options, true);
+        assert_eq!(douban_title.en_name.as_deref(), Some("Show"));
+        assert_eq!(douban_title.doubanid.as_deref(), Some("3541415"));
+        assert_eq!(douban_title.media_source, Some(MediaSource::Douban));
+        assert_eq!(douban_title.begin_season, Some(1));
+        assert_eq!(douban_title.begin_episode, Some(1));
+
+        let douban_path = build_meta_path(
+            "/media/Show [doubanid=3541415]/Season 1/S01E01.mkv",
+            &options,
+        );
+        assert_eq!(douban_path.en_name.as_deref(), Some("Show"));
+        assert_eq!(douban_path.doubanid.as_deref(), Some("3541415"));
+
+        // #6e：Specials 目录识别为第 0 季且不覆写剧名
+        let specials = build_meta_path("/media/Frieren (2023)/Specials/01.mkv", &options);
+        assert_eq!(specials.en_name.as_deref(), Some("Frieren"));
+        assert_eq!(specials.year.as_deref(), Some("2023"));
+        assert_eq!(specials.begin_season, Some(0));
+        assert_eq!(specials.begin_episode, Some(1));
+
+        // #12：小数集/SP 文件不覆写父目录片名 + apply_words/web_source 合并
+        let dec_file = build_meta_path(
+            "/downloads/[LoliHouse] Frieren [BDRip 1080p]/12.5.mkv",
+            &options,
+        );
+        assert_eq!(dec_file.en_name.as_deref(), Some("Frieren"));
+        assert_eq!(dec_file.begin_episode, None);
+
+        let sp_file = build_meta_path(
+            "/downloads/[LoliHouse] Frieren [BDRip 1080p]/SP01.mkv",
+            &options,
+        );
+        assert_eq!(sp_file.en_name.as_deref(), Some("Frieren"));
+        assert_eq!(sp_file.begin_episode, None);
+
+        let nf_dir = build_meta_path(
+            "/downloads/Show.S01.2025.2160p.NF.WEB-DL.H265-AnimeF@ADWeb/01.mkv",
+            &options,
+        );
+        assert_eq!(nf_dir.web_source.as_deref(), Some("Netflix"));
+        assert_eq!(nf_dir.resource_team.as_deref(), Some("ADWeb"));
+        assert_eq!(nf_dir.begin_season, Some(1));
+        assert_eq!(nf_dir.begin_episode, Some(1));
+
+        // #13：短片名动漫、单文件 3+ 集区间、s=0/e=0、小数集片名清洗与混合合集
+        for (title, expected_name, expected_ep, expected_end) in [
+            ("[LoliHouse] Fate - 01 [1080p].mkv", "Fate", 1, None),
+            ("[LoliHouse] Lain - 01 [1080p].mkv", "Lain", 1, None),
+            ("[LoliHouse] Baki - 01 [1080p].mkv", "Baki", 1, None),
+            ("[LoliHouse] Nana [01-47] [1080p].mkv", "Nana", 1, Some(47)),
+            ("[LoliHouse] Show [01-12] [1080p].mkv", "Show", 1, Some(12)),
+        ] {
+            let m = build_meta_info(title, None, &options, true);
+            assert_eq!(m.en_name.as_deref(), Some(expected_name), "title: {title}");
+            assert_eq!(m.begin_episode, Some(expected_ep), "title: {title}");
+            assert_eq!(m.end_episode, expected_end, "title: {title}");
+        }
+
+        let multi_ep = build_meta_info(
+            "Show.S01E01-E03.2024.1080p.NF.WEB-DL.H265-ADWeb.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(multi_ep.begin_season, Some(1));
+        assert_eq!(multi_ep.begin_episode, Some(1));
+        assert_eq!(multi_ep.end_episode, Some(3));
+        assert_eq!(multi_ep.total_episode, 3);
+
+        let zero_se = build_meta_info(
+            "Show {[tmdbid=12345;type=tv;s=0;e=0]} 1080p.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(zero_se.begin_season, Some(0));
+        assert_eq!(zero_se.total_season, 1);
+        assert_eq!(zero_se.begin_episode, Some(0));
+        assert_eq!(zero_se.total_episode, 1);
+
+        let frieren_125 = build_meta_info(
+            "[LoliHouse] Frieren - 12.5 [WebRip 1080p HEVC].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(frieren_125.en_name.as_deref(), Some("Frieren"));
+        assert_eq!(frieren_125.begin_episode, None);
+
+        let frieren_005 = build_meta_info(
+            "[LoliHouse] Frieren - 00.5 [WebRip 1080p HEVC].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(frieren_005.en_name.as_deref(), Some("Frieren"));
+        assert_eq!(frieren_005.begin_season, None);
+        assert_eq!(frieren_005.begin_episode, None);
+
+        let mix_pack = build_meta_info("Show [1-12合集+OVA] 1080p", None, &options, true);
+        assert_eq!(mix_pack.cn_name, None);
+        assert_eq!(mix_pack.en_name.as_deref(), Some("Show"));
+        assert_eq!(mix_pack.begin_episode, Some(1));
+        assert_eq!(mix_pack.end_episode, Some(12));
+        assert_eq!(mix_pack.total_episode, 12);
+
+        // #17：第2期/第二季 第01话、两/〇、最终季、SP/OVA/OAD/NCOP、BDRIP、Se7en
+        let frieren_sub = build_meta_info(
+            "葬送的芙莉莲",
+            Some("第2期 / 第二季 第01话"),
+            &options,
+            true,
+        );
+        assert_eq!(frieren_sub.begin_season, Some(2));
+        assert_eq!(frieren_sub.begin_episode, Some(1));
+
+        let liang = build_meta_info("唐朝诡事录 第两季 第01集", None, &options, true);
+        assert_eq!(liang.cn_name.as_deref(), Some("唐朝诡事录"));
+        assert_eq!(liang.begin_season, Some(2));
+        assert_eq!(liang.begin_episode, Some(1));
+
+        let ling_yi = build_meta_info("凡人修仙传 第〇一集", None, &options, true);
+        assert_eq!(ling_yi.cn_name.as_deref(), Some("凡人修仙传"));
+        assert_eq!(ling_yi.begin_episode, Some(1));
+
+        let final_season = build_meta_info("进击的巨人 最终季 第1集", None, &options, true);
+        assert_eq!(final_season.cn_name.as_deref(), Some("进击的巨人"));
+        assert_eq!(final_season.begin_episode, Some(1));
+        assert_eq!(final_season.media_type, "电视剧");
+
+        for extra_title in [
+            "[LoliHouse] Show - SP01 [BDRip 1080p].mkv",
+            "[LoliHouse] Show - OVA [BDRip 1080p].mkv",
+            "[LoliHouse] Show - OVA01 [BDRip 1080p].mkv",
+            "[LoliHouse] Show - OAD02 [BDRip 1080p].mkv",
+            "[LoliHouse] Show - NCOP01 [BDRip 1080p].mkv",
+        ] {
+            let m = build_meta_info(extra_title, None, &options, true);
+            assert_eq!(m.en_name.as_deref(), Some("Show"), "title: {extra_title}");
+            assert_eq!(
+                m.resource_type.as_deref(),
+                Some("BDRIP"),
+                "title: {extra_title}"
+            );
+            assert_eq!(m.begin_episode, None, "title: {extra_title}");
+        }
+
+        let se7en = build_meta_info("Se7en 1995 1080p BluRay.mkv", None, &options, true);
+        assert_eq!(se7en.en_name.as_deref(), Some("Se7en"));
+        assert_eq!(se7en.year.as_deref(), Some("1995"));
+    }
+
+    /// 超长中文数字（20 个“一”）与负值转换不得发生整数溢出回绕或 panic。
+    #[test]
+    fn cn_number_overflow_and_negative_guards_do_not_wrap_or_panic() {
+        let twenty_ones = "一".repeat(20);
+        assert_eq!(super::cn_number_to_i64(&twenty_ones), None);
+        assert_eq!(
+            super::cn_number_to_i64(&format!("{}百", "一".repeat(18))),
+            None
+        );
+        assert_eq!(super::i64_to_cn_number(-1), "-1");
+        assert_eq!(super::i64_to_cn_number(-99), "-99");
+
+        let options = ParseOptions::empty();
+        let title = format!("某剧 第{twenty_ones}集");
+        let parsed_title = build_meta_info(&title, None, &options, true);
+        assert_eq!(parsed_title.begin_episode, None);
+
+        let parsed_sub =
+            build_meta_info("某剧", Some(&format!("第{twenty_ones}集")), &options, true);
+        assert_eq!(parsed_sub.begin_episode, None);
     }
 }

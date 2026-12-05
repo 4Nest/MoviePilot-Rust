@@ -1,6 +1,7 @@
 mod engine;
 mod expression;
 mod model;
+pub(crate) mod redos;
 
 pub(crate) use engine::filter_torrents;
 pub(crate) use expression::{parse_filter_rule, RuleExpr};
