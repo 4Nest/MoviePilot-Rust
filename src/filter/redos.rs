@@ -484,10 +484,7 @@ fn branches_may_overlap(branches: &[Vec<Node>]) -> bool {
     // 而 `(a|aa)+` 剥离 `a` 后出现空分支，仍判定为重叠。
     let mut common_prefix = 0usize;
     if let Some((first, rest)) = branches.split_first() {
-        loop {
-            let Some(Node::Literal(first_ch)) = first.get(common_prefix) else {
-                break;
-            };
+        while let Some(Node::Literal(first_ch)) = first.get(common_prefix) {
             if rest.iter().all(|branch| {
                 matches!(branch.get(common_prefix), Some(Node::Literal(ch)) if ch == first_ch)
             }) {
@@ -554,15 +551,11 @@ fn walk_sequence(nodes: &[Node], inside_repeat: bool) -> bool {
                     return true;
                 }
             }
-            Node::Group(branches) => {
-                if walk_branches(branches, inside_repeat) {
-                    return true;
-                }
+            Node::Group(branches) if walk_branches(branches, inside_repeat) => {
+                return true;
             }
-            Node::Assertion(branches) => {
-                if walk_branches(branches, false) {
-                    return true;
-                }
+            Node::Assertion(branches) if walk_branches(branches, false) => {
+                return true;
             }
             _ => {}
         }
