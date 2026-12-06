@@ -844,12 +844,12 @@ fn parse_anime(
         }
         if let Some(en_name) = meta.en_name.clone() {
             let fixed = clean_anime_en_name(&en_name);
-            if !fixed.is_empty() {
+            if fixed.is_empty() {
+                meta.en_name = None;
+            } else {
                 let titled = to_title_case(&fixed);
-                meta.en_name = Some(restore_leading_numeric_token(
-                    &titled,
-                    leading_num_token.as_deref(),
-                ));
+                let restored = restore_leading_numeric_token(&titled, leading_num_token.as_deref());
+                meta.en_name = (!restored.is_empty()).then_some(restored);
             }
         }
         if let Some(year) = first_element(elements, Category::AnimeYear)
@@ -923,9 +923,14 @@ fn parse_anime(
         let matched_team = matched_release_group.map(|matched| {
             expand_leading_bracket_at_group(&original_title, &matched).unwrap_or(matched)
         });
-        let filtered_origin_group =
-            origin_release_group.filter(|group| !is_invalid_anime_release_group(group));
-        meta.resource_team = matched_team.or(preferred_leading).or(filtered_origin_group);
+        let filtered_origin_group = origin_release_group
+            .map(|group| group.trim().to_string())
+            .filter(|group| !group.is_empty() && !is_invalid_anime_release_group(group));
+        meta.resource_team = matched_team
+            .or(preferred_leading)
+            .or(filtered_origin_group)
+            .map(|group| group.trim().to_string())
+            .filter(|group| !group.is_empty());
         meta.customization =
             match_customization(&original_title, options.customization_regex.as_ref());
         let mut sources = VideoState::default();
@@ -1781,7 +1786,12 @@ fn init_video_encode(meta: &mut MetaResult, state: &mut VideoState, token: &str)
             meta.video_encode = value;
             state.last_token = meta.video_encode.clone().unwrap_or_default();
         } else if meta.video_encode.as_deref() == Some("10bit") {
-            if let Some(value) = cap.get(1).map(|item| item.as_str().to_uppercase()) {
+            let value = cap
+                .get(2)
+                .map(|item| item.as_str().to_uppercase())
+                .or_else(|| cap.get(3).map(|item| item.as_str().to_lowercase()))
+                .or_else(|| cap.get(1).map(|item| item.as_str().to_uppercase()));
+            if let Some(value) = value {
                 meta.video_encode = Some(format!("{value} 10bit"));
                 state.last_token = value;
             }
@@ -1804,7 +1814,11 @@ fn init_video_encode(meta: &mut MetaResult, state: &mut VideoState, token: &str)
     } else if token.eq_ignore_ascii_case("10BIT") {
         state.last_token_type = "videoencode".to_string();
         meta.video_encode = Some(if let Some(existing) = meta.video_encode.as_ref() {
-            format!("{existing} 10bit")
+            if existing.to_ascii_lowercase().contains("10bit") {
+                existing.clone()
+            } else {
+                format!("{existing} 10bit")
+            }
         } else {
             "10bit".to_string()
         });
@@ -1873,11 +1887,12 @@ fn init_audio_encode(meta: &mut MetaResult, state: &mut VideoState, token: &str)
         if let Some(audio) = meta.audio_encode.clone() {
             meta.audio_encode = Some(if state.last_token.chars().all(|ch| ch.is_ascii_digit()) {
                 format!("{audio}.{token}")
-            } else if audio
-                .chars()
-                .last()
-                .map(|ch| ch.is_ascii_digit())
-                .unwrap_or(false)
+            } else if !state.last_token.ends_with("AC3")
+                && audio
+                    .chars()
+                    .last()
+                    .map(|ch| ch.is_ascii_digit())
+                    .unwrap_or(false)
             {
                 let (prefix, suffix) = audio.split_at(audio.len() - 1);
                 format!("{prefix} {suffix}.{token}")
@@ -2883,10 +2898,11 @@ fn clean_anime_en_name(name: &str) -> String {
         .replace_all(&no_cn, "")
         .trim()
         .to_string();
-    ANIME_TRAILING_EXTRA_RE
+    let cleaned = ANIME_TRAILING_EXTRA_RE
         .replace_all(&stripped, "")
         .trim()
-        .to_string()
+        .to_string();
+    SPACE_RE.replace_all(&cleaned, " ").trim().to_string()
 }
 
 /// 清洗动漫中文名，保留标题主体并剥离季集和特典信息。
@@ -2898,10 +2914,11 @@ fn clean_anime_cn_name(name: &str) -> String {
         .replace_all(&keyword, "")
         .trim()
         .to_string();
-    ANIME_TRAILING_EXTRA_RE
+    let cleaned = ANIME_TRAILING_EXTRA_RE
         .replace_all(&stripped, "")
         .trim()
-        .to_string()
+        .to_string();
+    SPACE_RE.replace_all(&cleaned, " ").trim().to_string()
 }
 
 /// 从中文动漫名里提取搜索关键字。
@@ -4800,5 +4817,83 @@ mod tests {
         let parsed_sub =
             build_meta_info("某剧", Some(&format!("第{twenty_ones}集")), &options, true);
         assert_eq!(parsed_sub.begin_episode, None);
+    }
+
+    /// 验证字幕组首尾空白、clean_anime_en_name 置空、重复 10bit 去重与 AC3.2.0 不误拆。
+    #[test]
+    fn meta_string_cleanup_regression_guards() {
+        let options = ParseOptions::empty();
+
+        // P0-4：首括号字幕组带空白须 trim，纯空白不得赋值给 resource_team
+        let trimmed = build_meta_info(
+            "[ LoliHouse ] 某番剧 - 01 [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(trimmed.resource_team.as_deref(), Some("LoliHouse"));
+
+        let blank_group = build_meta_info("[   ] 某番剧 - 01 [1080p].mkv", None, &options, true);
+        assert_eq!(blank_group.resource_team, None);
+
+        // P1-19 & P2-12：clean_anime_en_name 清洗后折叠连续空格；全噪声清洗结果为空时置 None
+        assert_eq!(
+            super::clean_anime_en_name("Foo   10bit   Bar"),
+            "Foo 10bit Bar"
+        );
+        assert_eq!(super::clean_anime_en_name("Foo  S01  Bar"), "Foo Bar");
+        assert_eq!(super::clean_anime_en_name("第1季"), "");
+        assert_eq!(super::clean_anime_en_name("中文片名"), "");
+
+        // 含纯中文英文槽位在清洗为空时不得残留脏值
+        let cn_only = build_meta_info(
+            "[LoliHouse] 葬送的芙莉莲 / 第1季 - 01 [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(cn_only.en_name, None);
+
+        // P2-12：重复 10bit 不得拼出 "H265 10bit 10bit" / "10bit 10bit"
+        let dup_10bit = build_meta_info(
+            "Sample.Movie.2026.2160p.WEB-DL.H265.10bit.10bit-GROUP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dup_10bit.video_encode.as_deref(), Some("H265 10bit"));
+
+        let lead_dup_10bit = build_meta_info(
+            "Sample.Movie.2026.2160p.WEB-DL.10bit.x265.10bit-GROUP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(lead_dup_10bit.video_encode.as_deref(), Some("x265 10bit"));
+
+        // P2-12：AC3.2.0 / AC3.5.1 不得误拆成 "AC 3.2.0"，且 DDP5.1 仍拆为 "DDP 5.1"
+        let ac3_20 = build_meta_info(
+            "Sample.Movie.2026.1080p.WEB-DL.H264.AC3.2.0-GROUP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(ac3_20.audio_encode.as_deref(), Some("AC3 2.0"));
+
+        let ac3_51 = build_meta_info(
+            "Sample.Movie.2026.1080p.WEB-DL.H264.AC3.5.1-GROUP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(ac3_51.audio_encode.as_deref(), Some("AC3 5.1"));
+
+        let ddp_51 = build_meta_info(
+            "Sample.Movie.2026.1080p.WEB-DL.H264.DDP5.1-GROUP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(ddp_51.audio_encode.as_deref(), Some("DDP 5.1"));
     }
 }

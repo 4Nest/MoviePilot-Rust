@@ -217,6 +217,7 @@ pub(super) fn restore_names(meta: &mut MetaResult, title: &str) -> bool {
     let Some((group, tail)) = bracket_block(title) else {
         return false;
     };
+    let group = group.trim();
     let mut rest = tail.trim();
     // [片名][01] 只有一个名字，首括号不能被无条件当作字幕组剥离。
     if bracket_block(rest).is_some_and(|(content, _)| EPISODE.is_match(content)) {
@@ -438,7 +439,7 @@ pub(super) fn restore_names(meta: &mut MetaResult, title: &str) -> bool {
                 meta.media_type = "电视剧".to_string();
             }
         }
-        if meta.resource_team.is_none() && !is_label(group) {
+        if meta.resource_team.is_none() && !group.is_empty() && !is_label(group) {
             meta.resource_team = Some(group.to_string());
         }
         if meta.resource_pix.is_none() {

@@ -1006,4 +1006,16 @@ mod tests {
             filter_torrents(&groups, &[t_4k, t_1080], &matcher, &media, &opts, false).unwrap();
         assert_eq!(res, vec![(0, 100), (1, 99)]);
     }
+
+    #[test]
+    fn default_content_skips_empty_fields_without_trailing_spaces() {
+        let title_only = make_torrent("Movie 2026 1080p", "", &[], 100.0, 0);
+        assert_eq!(title_only.default_content(), "Movie 2026 1080p");
+
+        let with_blank_labels = make_torrent("Movie 2026", "  ", &["", " 中字 ", "  "], 100.0, 0);
+        assert_eq!(with_blank_labels.default_content(), "Movie 2026 中字");
+
+        let full = make_torrent("Movie 2026", "副标题", &["中字", "HDR"], 100.0, 0);
+        assert_eq!(full.default_content(), "Movie 2026 副标题 中字 HDR");
+    }
 }

@@ -127,14 +127,22 @@ impl TorrentSnapshot {
         }
     }
 
-    /// 拼接默认匹配内容：标题、副标题和标签（空字段不拼入字面量 "None"）。
+    /// 拼接默认匹配内容：标题、副标题和标签（空字段不拼入字面量 "None" 或多余空格）。
     pub(super) fn default_content(&self) -> String {
-        format!(
-            "{} {} {}",
-            self.title,
-            self.description,
-            self.labels.join(" ")
-        )
+        let mut parts: Vec<&str> = Vec::with_capacity(2 + self.labels.len());
+        if !self.title.trim().is_empty() {
+            parts.push(self.title.as_str());
+        }
+        if !self.description.trim().is_empty() {
+            parts.push(self.description.as_str());
+        }
+        for label in &self.labels {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+        parts.join(" ")
     }
 
     /// 读取任意 TorrentInfo 字段的匹配文本列表。
