@@ -3,10 +3,11 @@ use super::model::{ExplicitMetaInfo, MediaSource, MetaResult, TokenCursor, Video
 use super::options::ParseOptions;
 use super::patterns::*;
 use super::regex::Regex;
+use super::variant::match_content_variant;
 use anitomy_pure::elements::Category;
 use anitomy_pure::Parser;
 use fancy_regex::Captures;
-use golia_pinyin::{is_valid_syllable, segment};
+use golia_pinyin::is_valid_syllable;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +51,7 @@ pub(crate) fn build_meta_info(
         if options.media_exts.contains(&suffix.to_lowercase()) {
             parsed_title = if matches!(
                 suffix.to_lowercase().as_str(),
-                ".ass" | ".srt" | ".ssa" | ".sup"
+                ".ass" | ".srt" | ".ssa" | ".sup" | ".vtt" | ".sub"
             ) {
                 SUBTITLE_LANGUAGE_SUFFIX_RE
                     .replace_all(&stem, "")
@@ -104,7 +105,10 @@ pub(crate) fn build_meta_info(
         meta.resource_team = None;
     }
     super::anime_titles::restore_explicit_episode(&mut meta, &normalized_title);
-    if normalized_title != parsed_title {
+    if normalized_title != parsed_title
+        && (parsed_title.trim_start().starts_with(['[', '【'])
+            || !EXPLICIT_VIDEO_SE_RE.is_match(&parsed_title))
+    {
         meta.kind = "anime".to_string();
     }
     if normalized_title != parsed_title || parsing_title != normalized_title {
@@ -124,6 +128,7 @@ pub(crate) fn build_meta_info(
                     media_exts: options.media_exts.clone(),
                     release_group_regex: options.release_group_regex.clone(),
                     customization_regex: options.customization_regex.clone(),
+                    content_variant_rules: options.content_variant_rules.clone(),
                     streaming_platforms: options.streaming_platforms.clone(),
                 },
                 false,
@@ -195,15 +200,19 @@ pub(crate) fn build_meta_path(path: &str, options: &ParseOptions) -> MetaResult 
     file_meta
 }
 
-/// 根据集数命名选择动漫解析器，分辨率方括号本身不构成集数证据。
+/// 根据集数命名选择动漫解析器，分辨率方括号本身不构成集数证据；
+/// 无动漫括号发布组前缀的标准 SxxExx 剧集优先走普通视频解析，避免被 `[2160p] [100]` 或单集名中的 " - 数字 " 劫持。
 fn is_anime(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    if ANIME_BRACKET_RE.is_match(name)
-        || ANIME_STANDALONE_EPISODE_BRACKET_RE.is_match(name)
-        || ANIME_DASH_EPISODE_RE.is_match(name)
-    {
+    if EXPLICIT_VIDEO_SE_RE.is_match(name) && !name.trim_start().starts_with(['[', '【']) {
+        return false;
+    }
+    if ANIME_BRACKET_RE.is_match(name) || ANIME_STANDALONE_EPISODE_BRACKET_RE.is_match(name) {
+        return true;
+    }
+    if ANIME_DASH_EPISODE_RE.is_match(name) {
         return true;
     }
     if VIDEO_SEASON_EPISODE_RE.is_match(name) {
@@ -343,7 +352,8 @@ pub(crate) fn find_explicit_metainfo(title: &str) -> ExplicitMetaInfo {
         if let Some(media_id) = EMBY_TMDB_RE_LIST[0]
             .captures_iter(&parsed_title)
             .filter_map(|capture| capture.get(1))
-            .find_map(|item| normalize_legacy_media_id(item.as_str()))
+            .filter_map(|item| normalize_legacy_media_id(item.as_str()))
+            .last()
         {
             info.tmdbid = Some(media_id);
         }
@@ -387,20 +397,32 @@ pub(crate) fn find_explicit_metainfo(title: &str) -> ExplicitMetaInfo {
     info
 }
 
-/// 从标题移除扩展数据源ID标签，并保留优先出现的原生ID。
+/// 从标题移除扩展数据源ID标签；存在多个合法标签（如片名自带 {tmdb-99999} + 末尾真实 {tmdb-11111}）时取最靠右的合法 ID。
 fn remove_explicit_media_id(
     title: &mut String,
     current: Option<String>,
     patterns: &[Regex],
 ) -> Option<String> {
     let mut media_id = current;
-    for pattern in patterns {
-        if media_id.is_none() {
-            media_id = pattern
-                .captures_iter(title)
-                .filter_map(|capture| capture.get(1))
-                .find_map(|item| normalize_legacy_media_id(item.as_str()));
+    if media_id.is_none() {
+        let mut best: Option<(usize, String)> = None;
+        for pattern in patterns {
+            for capture in pattern.captures_iter(title) {
+                if let (Some(full), Some(item)) = (capture.get(0), capture.get(1)) {
+                    if let Some(normalized) = normalize_legacy_media_id(item.as_str()) {
+                        let end = full.end();
+                        if best.as_ref().is_none_or(|(best_end, _)| end >= *best_end) {
+                            best = Some((end, normalized));
+                        }
+                    }
+                }
+            }
         }
+        if let Some((_, id)) = best {
+            media_id = Some(id);
+        }
+    }
+    for pattern in patterns {
         *title = pattern.replace_all(title, "").trim().to_string();
     }
     media_id
@@ -513,16 +535,47 @@ fn parse_video(
     }
 
     let mut working_title = title.to_string();
+    let mut stripped_first_bracket: Option<String> = None;
     if let Some(cap) = FIRST_BRACKET_RE.captures(&working_title) {
         if let Some(content) = cap.get(1) {
             let end = cap.get(0).map(|item| item.end()).unwrap_or(0);
+            let bracket_trimmed = content.as_str().trim();
+            let after_bracket = &working_title[end..];
             if BRACKET_DOT_TITLE_RE.is_match(content.as_str())
                 && BRACKET_RESOURCE_RE.is_match(content.as_str())
             {
-                working_title = format!("{}{}", content.as_str(), &working_title[end..]);
+                working_title = format!("{}{}", content.as_str(), after_bracket);
+            } else if !bracket_trimmed.is_empty()
+                && LEADING_META_AFTER_BRACKET_RE.is_match(after_bracket.trim())
+                && !bracket_trimmed.chars().all(|ch| ch.is_ascii_digit())
+                && !BRACKET_RESOURCE_RE.is_match(bracket_trimmed)
+                && match_release_group(
+                    &format!("[{bracket_trimmed}]"),
+                    options.release_group_regex.as_ref(),
+                )
+                .is_none()
+            {
+                working_title = format!("{bracket_trimmed} {}", after_bracket.trim())
+                    .trim()
+                    .to_string();
             } else {
-                working_title = working_title[end..].to_string();
+                if !bracket_trimmed.is_empty() {
+                    stripped_first_bracket = Some(bracket_trimmed.to_string());
+                }
+                working_title = after_bracket.to_string();
             }
+        }
+    }
+    let mut leading_channel_pix: Option<String> = None;
+    if let Some(cap) = LEADING_CHANNEL_PIX_RE.captures(&working_title) {
+        if let Some(full) = cap.get(0) {
+            if let Some(pix) = cap.get(1) {
+                let lower = pix.as_str().to_ascii_lowercase();
+                if matches!(lower.as_str(), "2k" | "4k" | "8k") {
+                    leading_channel_pix = Some(lower);
+                }
+            }
+            working_title = working_title[full.end()..].trim_start().to_string();
         }
     }
     let is_movie_collection = is_movie_year_range_collection(&working_title);
@@ -533,6 +586,16 @@ fn parse_video(
             .replace_all(&working_title, "$1$2")
             .to_string();
     }
+    working_title = SEASON_DISC_RE
+        .replace_all(&working_title, |cap: &Captures<'_>| {
+            let season = cap.name("season").map(|m| m.as_str()).unwrap_or("");
+            let disc_num = cap
+                .name("disc")
+                .and_then(|m| m.as_str().parse::<i64>().ok())
+                .unwrap_or(1);
+            format!("S{season} Disc{disc_num}")
+        })
+        .to_string();
     working_title = PLUS_TILDE_EPISODE_RE
         .replace_all(&working_title, |cap: &Captures<'_>| {
             let season = cap.name("season").map(|m| m.as_str()).unwrap_or("");
@@ -544,6 +607,9 @@ fn parse_video(
     let bracket_episode_pack = extract_bracket_episode_pack(&working_title);
     if bracket_episode_pack.is_some() {
         working_title = BRACKET_EPISODE_PACK_RE
+            .replace_all(&working_title, " ")
+            .to_string();
+        working_title = PLUS_BONUS_EPISODE_PACK_RE
             .replace_all(&working_title, " ")
             .to_string();
     }
@@ -563,6 +629,9 @@ fn parse_video(
     working_title = strip_file_size(&working_title);
     working_title = DATE_RE.replace_all(&working_title, "").to_string();
     working_title = strip_crc32_checksum(&working_title);
+    working_title = CHANNEL_CODEC_GLUE_RE
+        .replace_all(&working_title, " ")
+        .to_string();
 
     let mut tokens = TokenCursor::new(&working_title);
     let mut token = tokens.get_next();
@@ -574,6 +643,7 @@ fn parse_video(
             state.continue_flag = true;
             continue;
         }
+        let prev_last_type = state.last_token_type.clone();
         init_part(&mut meta, &mut state, &current, &mut tokens);
         if state.continue_flag {
             init_name(&mut meta, &mut state, &current, &tokens);
@@ -582,10 +652,10 @@ fn parse_video(
             init_year(&mut meta, &mut state, &current);
         }
         if state.continue_flag {
-            init_resource_pix(&mut meta, &mut state, &current);
+            init_resource_pix(&mut meta, &mut state, &current, &tokens);
         }
         if state.continue_flag {
-            init_season(&mut meta, &mut state, &current, isfile);
+            init_season(&mut meta, &mut state, &current, &tokens, isfile);
         }
         if state.continue_flag {
             init_episode(
@@ -610,7 +680,7 @@ fn parse_video(
             );
         }
         if state.continue_flag {
-            init_video_encode(&mut meta, &mut state, &current);
+            init_video_encode(&mut meta, &mut state, &current, &tokens);
         }
         if state.continue_flag {
             init_video_bit(&mut meta, &mut state, &current);
@@ -621,15 +691,24 @@ fn parse_video(
         if state.continue_flag {
             init_fps(&mut meta, &mut state, &current);
         }
+        // 遇到未被任何解析器消费的普通单集标题词时清空 episode 延续态，防止跨词误吞数字作为结束集号。
+        if state.continue_flag && state.last_token_type == "episode" && prev_last_type == "episode"
+        {
+            state.last_token_type.clear();
+        }
         token = tokens.get_next();
         state.continue_flag = true;
     }
 
+    if meta.resource_pix.is_none() && leading_channel_pix.is_some() {
+        meta.resource_pix = leading_channel_pix;
+    }
     if !state.effect.is_empty() {
-        state.effect.reverse();
+        state.effect.sort_by_key(|item| effect_sort_key(item));
         meta.resource_effect = Some(state.effect.join(" "));
     }
     if !state.source.is_empty() {
+        normalize_resource_sources(&mut state.source);
         meta.resource_type = Some(state.source.join(" "));
     }
     if meta
@@ -678,6 +757,25 @@ fn parse_video(
     meta.cn_name = fix_video_name(&mut meta, cn_name);
     let en_name = meta.en_name.clone();
     meta.en_name = fix_video_name(&mut meta, en_name).map(|name| to_title_case(&name));
+    if meta_name(&meta).is_none() {
+        if let Some(bracket) = stripped_first_bracket.as_deref() {
+            if !bracket.chars().all(|ch| ch.is_ascii_digit())
+                && !BRACKET_RESOURCE_RE.is_match(bracket)
+                && match_release_group(
+                    &format!("[{bracket}]"),
+                    options.release_group_regex.as_ref(),
+                )
+                .is_none()
+            {
+                if is_chinese(bracket) {
+                    meta.cn_name = fix_video_name(&mut meta, Some(bracket.to_string()));
+                } else {
+                    meta.en_name = fix_video_name(&mut meta, Some(bracket.to_string()))
+                        .map(|name| to_title_case(&name));
+                }
+            }
+        }
+    }
     if meta
         .part
         .as_deref()
@@ -705,6 +803,8 @@ fn parse_video(
     }
     meta.resource_team = match_release_group(&original_title, options.release_group_regex.as_ref());
     meta.customization = match_customization(&original_title, options.customization_regex.as_ref());
+    meta.content_variant =
+        match_content_variant(&original_title, options.content_variant_rules.as_ref());
     if meta.video_bit.is_none() {
         meta.video_bit = extract_video_bit(meta.video_encode.as_deref().unwrap_or_default());
     }
@@ -833,6 +933,16 @@ fn parse_anime(
                 name = valid_initial_name;
             }
         }
+        // 修复 anitomy 将紧贴在片名后、方括号集号前的片名数字（如 Mob Psycho 100 [01]）误归为集号。
+        let mut overridden_bracket_ep: Option<i64> = None;
+        if let Some(ref mut current_name) = name {
+            if let Some((restored_name, bracket_ep)) =
+                restore_trailing_number_before_bracket_ep(current_name, &original_title)
+            {
+                *current_name = restored_name;
+                overridden_bracket_ep = Some(bracket_ep);
+            }
+        }
         if let Some(name) = name {
             split_anime_name(&mut meta, &name, &original_title, &prepared);
             restore_anime_slash_en_name(&mut meta, &original_title);
@@ -869,7 +979,12 @@ fn parse_anime(
             meta.media_type = MEDIA_TYPE_TV.to_string();
         }
         let episodes = all_elements(elements, Category::EpisodeNumber);
-        if let Some((begin, end)) = range_from_values(&episodes) {
+        if let Some(bracket_ep) = overridden_bracket_ep {
+            meta.begin_episode = Some(bracket_ep);
+            meta.end_episode = None;
+            meta.total_episode = 1;
+            meta.media_type = MEDIA_TYPE_TV.to_string();
+        } else if let Some((begin, end)) = range_from_values(&episodes) {
             meta.begin_episode = Some(begin);
             if end != begin {
                 meta.end_episode = Some(end);
@@ -933,6 +1048,8 @@ fn parse_anime(
             .filter(|group| !group.is_empty());
         meta.customization =
             match_customization(&original_title, options.customization_regex.as_ref());
+        meta.content_variant =
+            match_content_variant(&original_title, options.content_variant_rules.as_ref());
         let mut sources = VideoState::default();
         for source in all_elements(elements, Category::Source) {
             append_resource_source(&mut sources, &source);
@@ -1188,7 +1305,10 @@ fn init_name(meta: &mut MetaResult, state: &mut VideoState, token: &str, tokens:
     let is_roman_digit =
         token.chars().any(|ch| "MDCLXVI".contains(ch)) && ROMAN_NUMERALS_PATTERN.is_match(token);
     if token.chars().all(|ch| ch.is_ascii_digit()) || is_roman_digit {
-        if state.last_token_type == "name_se_words" {
+        if state.last_token_type == "name_se_words"
+            || (token.chars().all(|ch| ch.is_ascii_digit())
+                && matches!(state.last_token_type.as_str(), "SEASON" | "EPISODE"))
+        {
             return;
         }
         if meta_name(meta).is_some() {
@@ -1213,12 +1333,17 @@ fn init_name(meta: &mut MetaResult, state: &mut VideoState, token: &str, tokens:
                         meta.cn_name.clone().unwrap_or_default(),
                         token
                     ));
-                } else if state.last_token_type == "enname" {
+                } else if state.last_token_type == "enname"
+                    || (is_roman_digit
+                        && state.last_token_type == "EPISODE"
+                        && meta.en_name.is_some())
+                {
                     meta.en_name = Some(format!(
                         "{} {}",
                         meta.en_name.clone().unwrap_or_default(),
                         token
                     ));
+                    state.last_token_type = "enname".to_string();
                 }
                 state.continue_flag = false;
             } else if token.len() == 4 && state.unknown_name_str.is_empty() {
@@ -1252,7 +1377,7 @@ fn init_name(meta: &mut MetaResult, state: &mut VideoState, token: &str, tokens:
     }
 }
 
-/// 识别 Part/Cd/Dvd 等分段。
+/// 识别 Part/Cd/Dvd 等分段；拒绝无编号的孤立 DISC/DISK/CD/DVD/PART，避免劫持 Discovery Channel 等流媒体源。
 fn init_part(meta: &mut MetaResult, state: &mut VideoState, token: &str, tokens: &mut TokenCursor) {
     if meta_name(meta).is_none() {
         return;
@@ -1266,15 +1391,28 @@ fn init_part(meta: &mut MetaResult, state: &mut VideoState, token: &str, tokens:
         return;
     }
     if let Some(cap) = PART_PATTERN.captures(token) {
-        if meta.part.is_none() {
-            meta.part = cap.get(1).map(|item| item.as_str().to_string());
-        }
-        if let Some(next_value) = tokens.cur() {
-            let next_upper = next_value.to_uppercase();
-            if (next_value.chars().all(|ch| ch.is_ascii_digit())
-                && (next_value.len() == 1 || next_value.len() == 2 && next_value.starts_with('0')))
+        let Some(matched) = cap.get(1).map(|item| item.as_str()) else {
+            return;
+        };
+        let next_value = tokens.cur();
+        let has_next_index = next_value.as_deref().is_some_and(|next| {
+            let next_upper = next.to_uppercase();
+            (next.chars().all(|ch| ch.is_ascii_digit())
+                && (next.len() == 1 || next.len() == 2 && next.starts_with('0')))
                 || ["A", "B", "C", "I", "II", "III"].contains(&next_upper.as_str())
-            {
+        });
+        let is_bare_label = matches!(
+            matched.to_ascii_uppercase().as_str(),
+            "PART" | "CD" | "DVD" | "DISK" | "DISC"
+        );
+        if is_bare_label && !has_next_index {
+            return;
+        }
+        if meta.part.is_none() {
+            meta.part = Some(matched.to_string());
+        }
+        if has_next_index {
+            if let Some(next_value) = next_value {
                 meta.part = Some(format!(
                     "{}{}",
                     meta.part.clone().unwrap_or_default(),
@@ -1321,8 +1459,13 @@ fn init_year(meta: &mut MetaResult, state: &mut VideoState, token: &str) {
     state.stop_name_flag = true;
 }
 
-/// 识别分辨率。
-fn init_resource_pix(meta: &mut MetaResult, state: &mut VideoState, token: &str) {
+/// 识别分辨率；跳过 4K Remastered 等母带修复说明，并允许显式像素行高覆盖模糊 4k/2k/8k。
+fn init_resource_pix(
+    meta: &mut MetaResult,
+    state: &mut VideoState,
+    token: &str,
+    tokens: &TokenCursor,
+) {
     if meta_name(meta).is_none() {
         return;
     }
@@ -1330,7 +1473,12 @@ fn init_resource_pix(meta: &mut MetaResult, state: &mut VideoState, token: &str)
         state.last_token_type = "pix".to_string();
         state.continue_flag = false;
         state.stop_name_flag = true;
-        if meta.resource_pix.is_none() {
+        if meta.resource_pix.is_none()
+            || meta
+                .resource_pix
+                .as_deref()
+                .is_some_and(|cur| matches!(cur, "2k" | "4k" | "8k"))
+        {
             let value = cap
                 .get(1)
                 .or_else(|| cap.get(2))
@@ -1343,6 +1491,15 @@ fn init_resource_pix(meta: &mut MetaResult, state: &mut VideoState, token: &str)
             });
         }
     } else if let Some(cap) = RESOURCES_PIX_PATTERN2.captures(token) {
+        let next_is_remaster = tokens.cur().is_some_and(|next| {
+            matches!(
+                next.to_ascii_lowercase().as_str(),
+                "remastered" | "remaster" | "restoration" | "restored" | "scan" | "master"
+            )
+        });
+        if next_is_remaster {
+            return;
+        }
         state.last_token_type = "pix".to_string();
         state.continue_flag = false;
         state.stop_name_flag = true;
@@ -1353,7 +1510,13 @@ fn init_resource_pix(meta: &mut MetaResult, state: &mut VideoState, token: &str)
 }
 
 /// 识别季。
-fn init_season(meta: &mut MetaResult, state: &mut VideoState, token: &str, isfile: bool) {
+fn init_season(
+    meta: &mut MetaResult,
+    state: &mut VideoState,
+    token: &str,
+    tokens: &TokenCursor,
+    isfile: bool,
+) {
     let mut captures = SEASON_PATTERN.captures_iter(token).peekable();
     if captures.peek().is_some() {
         state.last_token_type = "season".to_string();
@@ -1383,12 +1546,25 @@ fn init_season(meta: &mut MetaResult, state: &mut VideoState, token: &str, isfil
         }
     } else if token.chars().all(|ch| ch.is_ascii_digit()) {
         if state.last_token_type == "SEASON" && meta.begin_season.is_none() && token.len() < 3 {
-            meta.begin_season = token.parse::<i64>().ok();
-            meta.total_season = 1;
-            state.last_token_type = "season".to_string();
-            state.stop_name_flag = true;
-            state.continue_flag = false;
-            meta.media_type = MEDIA_TYPE_TV.to_string();
+            let next_is_bit = tokens.cur().is_some_and(|next| {
+                next.eq_ignore_ascii_case("bit") || next.eq_ignore_ascii_case("bits")
+            });
+            if !next_is_bit {
+                meta.begin_season = token.parse::<i64>().ok();
+                meta.total_season = 1;
+                // "Season N" 已被消费为季号时，移除 en_name 末尾孤立残留的 "Season"。
+                if let Some(en_name) = meta.en_name.as_deref() {
+                    let trimmed = SEASON_SUFFIX_RE
+                        .replace_all(en_name.trim_end(), "")
+                        .trim_end()
+                        .to_string();
+                    meta.en_name = (!trimmed.is_empty()).then_some(trimmed);
+                }
+                state.last_token_type = "season".to_string();
+                state.stop_name_flag = true;
+                state.continue_flag = false;
+                meta.media_type = MEDIA_TYPE_TV.to_string();
+            }
         }
     } else if token.eq_ignore_ascii_case("SEASON") && meta.begin_season.is_none() {
         state.last_token_type = "SEASON".to_string();
@@ -1420,28 +1596,60 @@ fn init_episode(
             meta.begin_episode = None;
             meta.end_episode = None;
             meta.total_episode = 0;
+            meta.episode_list = None;
             state.bare_digit_episode = false;
         }
-        for cap in captures {
-            let value = (1..=4).find_map(|index| {
-                cap.get(index)
-                    .and_then(|item| item.as_str().parse::<i64>().ok())
-            });
-            if let Some(episode) = value {
-                if meta.begin_episode.is_none() {
-                    meta.begin_episode = Some(episode);
+        let mut extracted = Vec::new();
+        if DISCRETE_MULTI_EP_TOKEN_RE.is_match(token) {
+            for cap in SINGLE_EP_ITEM_RE.captures_iter(token) {
+                if let Some(ep) = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
+                    extracted.push(ep);
+                }
+            }
+        } else {
+            for cap in captures {
+                let value = (1..=4).find_map(|index| {
+                    cap.get(index)
+                        .and_then(|item| item.as_str().parse::<i64>().ok())
+                });
+                if let Some(episode) = value {
+                    extracted.push(episode);
+                }
+            }
+        }
+        // 单词元无连字符离散多集列举（如 S01E01E03E05）保留真实离散集号并按实际集数计数。
+        let has_range_dash = token
+            .chars()
+            .any(|ch| matches!(ch, '-' | '~' | '～' | '–' | '—'));
+        if meta.begin_episode.is_none() && extracted.len() >= 2 && !has_range_dash {
+            let mut unique_eps = extracted.clone();
+            unique_eps.sort_unstable();
+            unique_eps.dedup();
+            if unique_eps.len() >= 2
+                && (unique_eps[unique_eps.len() - 1] - unique_eps[0] + 1) != unique_eps.len() as i64
+                && !(isfile && unique_eps.len() > 2)
+            {
+                meta.begin_episode = Some(unique_eps[0]);
+                meta.end_episode = Some(unique_eps[unique_eps.len() - 1]);
+                meta.total_episode = unique_eps.len() as i64;
+                meta.episode_list = Some(unique_eps);
+                return;
+            }
+        }
+        for episode in extracted {
+            if meta.begin_episode.is_none() {
+                meta.begin_episode = Some(episode);
+                meta.total_episode = 1;
+            } else if episode > meta.begin_episode.unwrap_or_default() {
+                let begin = meta.begin_episode.unwrap_or_default();
+                meta.end_episode = Some(episode);
+                meta.total_episode = episode - begin + 1;
+                if isfile
+                    && meta.total_episode > 2
+                    && !has_explicit_episode_range(original_title, begin, episode)
+                {
+                    meta.end_episode = None;
                     meta.total_episode = 1;
-                } else if episode > meta.begin_episode.unwrap_or_default() {
-                    let begin = meta.begin_episode.unwrap_or_default();
-                    meta.end_episode = Some(episode);
-                    meta.total_episode = episode - begin + 1;
-                    if isfile
-                        && meta.total_episode > 2
-                        && !has_explicit_episode_range(original_title, begin, episode)
-                    {
-                        meta.end_episode = None;
-                        meta.total_episode = 1;
-                    }
                 }
             }
         }
@@ -1468,22 +1676,45 @@ fn init_episode(
         {
             let begin = meta.begin_episode.unwrap_or_default();
             let end = value.unwrap_or_default();
-            meta.end_episode = value;
-            meta.total_episode = end - begin + 1;
-            if isfile
-                && meta.total_episode > 2
-                && !has_explicit_episode_range(original_title, begin, end)
-            {
-                meta.end_episode = None;
-                meta.total_episode = 1;
+            let explicit_range = has_explicit_episode_range(original_title, begin, end);
+            let bare_dash_range = !state.bare_digit_episode && explicit_range;
+            let adjacent_pair = end == begin + 1 && token.len() <= 2;
+            if state.bare_digit_episode || bare_dash_range || adjacent_pair {
+                meta.end_episode = value;
+                meta.total_episode = end - begin + 1;
+                if isfile && meta.total_episode > 2 && !explicit_range {
+                    meta.end_episode = None;
+                    meta.total_episode = 1;
+                }
+                state.continue_flag = false;
+                meta.media_type = MEDIA_TYPE_TV.to_string();
             }
-            state.continue_flag = false;
-            meta.media_type = MEDIA_TYPE_TV.to_string();
         } else if meta.begin_episode.is_none()
             && token.len() > 1
             && token.len() < 4
-            && state.last_token_type != "year"
-            && state.last_token_type != "videoencode"
+            && !matches!(
+                state.last_token_type.as_str(),
+                "year"
+                    | "videoencode"
+                    | "audioencode"
+                    | "videobit"
+                    | "pix"
+                    | "source"
+                    | "effect"
+                    | "part"
+                    | "fps"
+            )
+            && !(meta.media_type != MEDIA_TYPE_TV
+                && meta.begin_season.is_none()
+                && (meta.resource_pix.is_some()
+                    || !state.source.is_empty()
+                    || meta.audio_encode.is_some()
+                    || meta.video_encode.is_some()))
+            && !(matches!(token, "264" | "265")
+                && (meta.resource_pix.is_some()
+                    || !state.source.is_empty()
+                    || meta.audio_encode.is_some()
+                    || meta.video_encode.is_some()))
             && token != state.unknown_name_str
         {
             meta.begin_episode = value;
@@ -1509,6 +1740,32 @@ fn init_episode(
         }
     } else if token.eq_ignore_ascii_case("EPISODE") {
         state.last_token_type = "EPISODE".to_string();
+    }
+}
+
+/// 规范化片源组合词序：保证 UHD 位于 BluRay 之前、REMUX 位于 BluRay 之后（统一 UHD BluRay REMUX）。
+fn normalize_resource_sources(sources: &mut Vec<String>) {
+    if let (Some(uhd_pos), Some(bluray_pos)) = (
+        sources.iter().position(|s| s == "UHD"),
+        sources.iter().position(|s| s == "BluRay"),
+    ) {
+        if uhd_pos > bluray_pos {
+            let item = sources.remove(uhd_pos);
+            sources.insert(bluray_pos, item);
+        }
+    }
+    if let (Some(remux_pos), Some(bluray_pos)) = (
+        sources.iter().position(|s| s == "REMUX"),
+        sources.iter().position(|s| s == "BluRay"),
+    ) {
+        if remux_pos < bluray_pos {
+            let item = sources.remove(remux_pos);
+            let new_bluray_pos = sources
+                .iter()
+                .position(|s| s == "BluRay")
+                .unwrap_or(sources.len().saturating_sub(1));
+            sources.insert(new_bluray_pos + 1, item);
+        }
     }
 }
 
@@ -1572,6 +1829,37 @@ fn init_resource_type(meta: &mut MetaResult, state: &mut VideoState, token: &str
     if upper == "WEBDL" {
         append_resource_source(state, "WEB-DL");
         state.continue_flag = false;
+        return;
+    }
+    if matches!(upper.as_str(), "DVHDR10+" | "DVHDR10P" | "DVHDR10PLUS") {
+        // 先入 DV 再入 HDR10+，经末尾 reverse() 后输出 "HDR10+ DV"，与空格写法 "DV HDR10+" 一致。
+        for item in ["DV", "HDR10+"] {
+            if !state
+                .effect
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(item))
+            {
+                state.effect.push(item.to_string());
+            }
+        }
+        state.last_token_type = "effect".to_string();
+        state.last_token = "HDR10+".to_string();
+        state.continue_flag = false;
+        state.stop_name_flag = true;
+        return;
+    }
+    if matches!(upper.as_str(), "2D+3D" | "3D+2D") {
+        if !state
+            .effect
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case("3D"))
+        {
+            state.effect.push("3D".to_string());
+        }
+        state.last_token_type = "effect".to_string();
+        state.last_token = "3D".to_string();
+        state.continue_flag = false;
+        state.stop_name_flag = true;
         return;
     }
     if upper == "VISION" && state.last_token_type == "effect" && state.last_token == "DOLBY" {
@@ -1763,7 +2051,12 @@ fn init_web_source(
 }
 
 /// 识别视频编码。
-fn init_video_encode(meta: &mut MetaResult, state: &mut VideoState, token: &str) {
+fn init_video_encode(
+    meta: &mut MetaResult,
+    state: &mut VideoState,
+    token: &str,
+    tokens: &TokenCursor,
+) {
     if meta_name(meta).is_none()
         || (meta.year.is_none()
             && meta.resource_pix.is_none()
@@ -1796,7 +2089,12 @@ fn init_video_encode(meta: &mut MetaResult, state: &mut VideoState, token: &str)
                 state.last_token = value;
             }
         }
-    } else if ["H", "X"].contains(&token.to_uppercase().as_str()) {
+    } else if ["H", "X"].contains(&token.to_uppercase().as_str())
+        && tokens
+            .cur()
+            .as_deref()
+            .is_some_and(|next| matches!(next, "264" | "265"))
+    {
         state.continue_flag = false;
         state.stop_name_flag = true;
         state.last_token_type = "videoencode".to_string();
@@ -1882,12 +2180,29 @@ fn init_audio_encode(meta: &mut MetaResult, state: &mut VideoState, token: &str)
                 cap.get(1).unwrap().as_str()
             ));
         }
+    } else if token.eq_ignore_ascii_case("X")
+        && state.last_token_type == "audioencode"
+        && meta
+            .audio_encode
+            .as_deref()
+            .is_some_and(|audio| audio.eq_ignore_ascii_case("DTS"))
+    {
+        state.continue_flag = false;
+        state.stop_name_flag = true;
+        meta.audio_encode = Some(format!(
+            "{}-{}",
+            meta.audio_encode.as_deref().unwrap_or("DTS"),
+            token.to_uppercase()
+        ));
+        state.last_token = "DTS-X".to_string();
     } else if token.chars().all(|ch| ch.is_ascii_digit()) && state.last_token_type == "audioencode"
     {
         if let Some(audio) = meta.audio_encode.clone() {
             meta.audio_encode = Some(if state.last_token.chars().all(|ch| ch.is_ascii_digit()) {
                 format!("{audio}.{token}")
             } else if !state.last_token.ends_with("AC3")
+                && !state.last_token.ends_with("MP2")
+                && !state.last_token.ends_with("MP3")
                 && audio
                     .chars()
                     .last()
@@ -2138,13 +2453,31 @@ fn init_subtitle(
         meta.media_type = MEDIA_TYPE_TV.to_string();
         meta.subtitle_flag = true;
     }
+    if meta.part.is_none() {
+        if let Some(cap) = CN_EPISODE_PART_RE.captures(&title_text) {
+            let part_char = cap
+                .name("br")
+                .or_else(|| cap.name("bare"))
+                .map(|m| m.as_str());
+            meta.part = match part_char {
+                Some("上") => Some("Part1".to_string()),
+                Some("中") => Some("PartB".to_string()),
+                Some("下") => Some("Part2".to_string()),
+                _ => None,
+            };
+        }
+    }
     if meta.begin_episode.is_some() || meta.total_episode > 0 {
         return;
     }
 
     // 明确的“集/话”优先于日文别名中的“第2期”；同类标记按出现顺序取值。
+    let has_all_episodes = SUBTITLE_EPISODE_ALL_RE.is_match(&title_text);
     let mut candidates = Vec::new();
     for cap in SUBTITLE_EPISODE_RE.captures_iter(&title_text) {
+        let Some(full_match) = cap.get(0) else {
+            continue;
+        };
         let begin = cap.get(1).and_then(|m| cn_number_to_i64(m.as_str()));
         let end = cap.get(2).and_then(|m| cn_number_to_i64(m.as_str()));
         if let Some(begin) = begin {
@@ -2153,7 +2486,31 @@ fn init_subtitle(
             {
                 continue;
             }
-            let is_period = cap.get(3).is_some_and(|m| m.as_str() == "期");
+            let unit = cap.get(3).map(|m| m.as_str()).unwrap_or_default();
+            // 电影系列中文译名「星球大战第四集：新希望」不转 TV：主标题无季集且「第」紧贴汉字、「集」后接冒号。
+            if end.is_none()
+                && unit == "集"
+                && meta.begin_season.is_none()
+                && meta.begin_episode.is_none()
+                && meta.media_type != MEDIA_TYPE_TV
+                && full_match.as_str().starts_with('第')
+                && title_text[..full_match.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_chinese_char)
+                && title_text[full_match.end()..]
+                    .trim_start()
+                    .starts_with([':', '：'])
+            {
+                continue;
+            }
+            // 全季包副标题已含「全N期/集」时，忽略 *第25集为1080p* 等星号备注中的单集说明。
+            if has_all_episodes
+                && is_inside_asterisk_note(&title_text, full_match.start(), full_match.end())
+            {
+                continue;
+            }
+            let is_period = unit == "期";
             if is_period {
                 if defer_period_episode {
                     continue;
@@ -2167,7 +2524,7 @@ fn init_subtitle(
             let priority = i32::from(is_period);
             candidates.push((
                 priority,
-                cap.get(0).unwrap().start(),
+                full_match.start(),
                 Some(begin),
                 end,
                 end.map_or(1, |end| end - begin + 1),
@@ -2180,6 +2537,12 @@ fn init_subtitle(
         }
     }
     for cap in SUBTITLE_EPISODE_RANGE_FIN_RE.captures_iter(&title_text) {
+        if cap
+            .get(0)
+            .is_some_and(|m| SUBTITLE_VOLUME_PREFIX_RE.is_match(&title_text[..m.start()]))
+        {
+            continue;
+        }
         let begin = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
         let end = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
         if let (Some(begin), Some(end)) = (begin, end) {
@@ -2195,6 +2558,12 @@ fn init_subtitle(
         }
     }
     for cap in SUBTITLE_BRACKET_EPISODE_RANGE_RE.captures_iter(&title_text) {
+        if cap
+            .get(0)
+            .is_some_and(|m| SUBTITLE_VOLUME_PREFIX_RE.is_match(&title_text[..m.start()]))
+        {
+            continue;
+        }
         let begin = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
         let end = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
         if let (Some(begin), Some(end)) = (begin, end) {
@@ -2231,6 +2600,19 @@ fn init_subtitle(
     }
 }
 
+/// 判断位置 `[start, end)` 是否位于副标题的 `*...*` 或 `※...※` 备注片段内。
+fn is_inside_asterisk_note(text: &str, start: usize, end: usize) -> bool {
+    let before = &text[..start];
+    let after = &text[end..];
+    for marker in ['*', '※'] {
+        let open_count = before.chars().filter(|&ch| ch == marker).count();
+        if open_count % 2 == 1 && after.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
 /// DIY 必须是独立的肯定标记，不能把“非 DIY”或简介中的词当成原盘属性。
 fn has_diy_description(description: &str) -> bool {
     let header = DESCRIPTION_INFO_RE
@@ -2242,6 +2624,44 @@ fn has_diy_description(description: &str) -> bool {
             let found = cap.get(0).unwrap();
             !DIY_NEGATION_RE.is_match(&header[..found.start()])
         })
+}
+
+/// 特效词确定性规范排序键（HDR/色域 < 杜比视界 < 3D < HQ/修订），确保二次整理幂等收敛不倒序震荡。
+fn effect_sort_key(effect: &str) -> (u8, String) {
+    let upper = effect.to_ascii_uppercase();
+    let rank =
+        if upper.starts_with("HDR") || matches!(upper.as_str(), "HLG" | "SDR" | "EDR" | "VIVID") {
+            0
+        } else if matches!(upper.as_str(), "DV" | "DOVI" | "DOLBY VISION" | "DOLBY") {
+            1
+        } else if matches!(upper.as_str(), "3D" | "2D+3D" | "3D+2D") {
+            2
+        } else {
+            3
+        };
+    (rank, upper)
+}
+
+/// 恢复紧跟在片名后、方括号集号前的片名数字（如 `Mob Psycho 100 [01][1080p]`）。
+fn restore_trailing_number_before_bracket_ep(
+    anime_name: &str,
+    original_title: &str,
+) -> Option<(String, i64)> {
+    let trimmed = anime_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let escaped = regex::escape(trimmed);
+    let pattern =
+        format!(r"(?i){escaped}\s+([1-9]\d{{0,2}})\s*[\[【]\s*(\d{{1,4}})(?:v\d+)?\s*[\]】]");
+    let re = Regex::new(&pattern).ok()?;
+    let cap = re.captures(original_title)?;
+    let title_num = cap.get(1)?.as_str();
+    let ep_num = cap.get(2)?.as_str().parse::<i64>().ok()?;
+    if (1900..=2099).contains(&ep_num) {
+        return None;
+    }
+    Some((format!("{trimmed} {title_num}"), ep_num))
 }
 
 /// 规范化普通影视名称。
@@ -2292,44 +2712,47 @@ fn is_in_episode(meta: &MetaResult, episode: i64) -> bool {
     }
 }
 
-/// 从描述里提取中文标题。
+/// 从描述里提取中文标题，跳过 `[连载]`/`韩综`/`金鹰纪实` 等前置分类与频道标签。
 fn get_title_from_description(description: &str) -> Option<String> {
-    DESCRIPTION_SPLIT_RE
-        .split(description)
-        .next()
-        .filter(|value| {
-            is_chinese(value)
-                && !super::anime_titles::is_label(value.trim_matches(['[', ']', '【', '】']))
-                && !AUXILIARY_CN_STEM_FULLMATCH_RE.is_match(value)
-                && !SEASON_EPISODE_CN_RE.is_match(value)
-                && !SUBTITLE_EPISODE_ALL_RE.is_match(value)
-                && !DESCRIPTION_INFO_RE.is_match(value)
-                && !DESCRIPTION_NOISE_RE.is_match(value)
-        })
-        .map(str::to_string)
+    for raw in DESCRIPTION_SPLIT_RE.split(description) {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let inner = value.trim_matches(['[', ']', '【', '】', '(', ')', '（', '）']);
+        if inner.is_empty()
+            || super::anime_titles::is_label(inner)
+            || DESCRIPTION_TITLE_PREFIX_NOISE_RE.is_match(inner)
+        {
+            continue;
+        }
+        if is_chinese(value)
+            && !AUXILIARY_CN_STEM_FULLMATCH_RE.is_match(value)
+            && !SEASON_EPISODE_CN_RE.is_match(value)
+            && !SUBTITLE_EPISODE_ALL_RE.is_match(value)
+            && !DESCRIPTION_INFO_RE.is_match(value)
+            && !DESCRIPTION_NOISE_RE.is_match(value)
+        {
+            return Some(value.to_string());
+        }
+        return None;
+    }
+    None
 }
 
-/// 判断英文名是否为拼音，复用 inputx-pinyin 的标准音节和连续拼音分词。
+/// 判断英文名是否为逐音节拼音：禁止丢弃数字词，且每个空白分词必须严格为单个标准拼音音节（不拆英文实词）。
 fn is_pinyin_like(name: &str) -> bool {
-    let words = name
-        .split_whitespace()
-        .filter_map(|word| {
-            let cleaned = word
-                .trim_matches(|ch: char| !ch.is_ascii_alphabetic())
-                .to_ascii_lowercase();
-            (!cleaned.is_empty()).then_some(cleaned)
-        })
-        .collect::<Vec<_>>();
-    !words.is_empty() && words.iter().all(|word| is_ascii_pinyin_word(word))
-}
-
-/// 判断 ASCII 字母词是否可按普通音节或连续拼音拆分。
-fn is_ascii_pinyin_word(word: &str) -> bool {
-    word.bytes().all(|byte| byte.is_ascii_alphabetic())
-        && (is_valid_syllable(word)
-            || segment(word)
-                .first()
-                .is_some_and(|item| !item.syllables.is_empty()))
+    let mut count = 0usize;
+    for word in name.split_whitespace() {
+        count += 1;
+        if word.is_empty() || !word.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+            return false;
+        }
+        if !is_valid_syllable(&word.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    count > 0
 }
 
 /// 动漫标题预处理，移植原 MetaAnime 的清洗规则。
@@ -2389,6 +2812,7 @@ fn prepare_anime_title(title: &str) -> String {
                 let mut cleaned = name.trim().to_string();
                 if is_chinese(&cleaned)
                     && !is_all_chinese(&cleaned)
+                    && !is_all_chinese_title(&cleaned)
                     && !ANIME_PREPARE_BRACKET_DIGIT_RE.is_match(&cleaned)
                 {
                     cleaned = ANIME_PREPARE_MIXED_CHINESE_RE
@@ -2577,7 +3001,7 @@ fn extract_decimal_episode_ints(title: &str) -> Vec<i64> {
 fn has_integer_episode_outside_decimal(title: &str, episode: i64) -> bool {
     let stripped = DECIMAL_EPISODE_RE.replace_all(title, " ");
     let pattern = format!(
-        r"(?i)(?:(?<![A-Za-z0-9])(?:S\d{{1,2}}\s*)?EP?|(?<=[\s])-\s*|(?<=[\[【])|第\s*)0*{episode}(?=$|[\s._\-\]】)）集话話期vV])"
+        r"(?i)(?:(?<![A-Za-z0-9])(?:S(?:\d{{1,2}}|(?:19|20)\d{{2}}|2100)\s*)?EP?|(?<=[\s])-\s*|(?<=[\[【])|第\s*)0*{episode}(?=$|[\s._\-\]】)）集话話期vV])"
     );
     Regex::new(&pattern)
         .map(|re| re.is_match(&stripped))
@@ -2598,18 +3022,20 @@ fn sanitize_decimal_episode(meta: &mut MetaResult, original_title: &str, decimal
     }
 }
 
-/// 提取方括号内的非年份集数范围（支持千集 [1001-1150] 与 [1-12合集+OVA]）。
+/// 提取方括号集数范围（[1001-1150]、[1-12合集+OVA]）及无括号加号特典合集范围（01-28+SPx11）。
 fn extract_bracket_episode_pack(title: &str) -> Option<(i64, i64)> {
-    for cap in BRACKET_EPISODE_PACK_RE.captures_iter(title) {
-        let begin_ep = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
-        let end_ep = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
-        if let (Some(begin_ep), Some(end_ep)) = (begin_ep, end_ep) {
-            if begin_ep >= 1
-                && end_ep > begin_ep
-                && end_ep < 10000
-                && !(begin_ep >= 1900 && end_ep <= 2155)
-            {
-                return Some((begin_ep, end_ep));
+    for pattern in [&*BRACKET_EPISODE_PACK_RE, &*PLUS_BONUS_EPISODE_PACK_RE] {
+        for cap in pattern.captures_iter(title) {
+            let begin_ep = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
+            let end_ep = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok());
+            if let (Some(begin_ep), Some(end_ep)) = (begin_ep, end_ep) {
+                if begin_ep >= 1
+                    && end_ep > begin_ep
+                    && end_ep < 10000
+                    && !(begin_ep >= 1900 && end_ep <= 2155)
+                {
+                    return Some((begin_ep, end_ep));
+                }
             }
         }
     }
@@ -3159,11 +3585,13 @@ fn merge_meta(target: &mut MetaResult, source: &MetaResult) {
         target.begin_episode = source.begin_episode;
         target.end_episode = source.end_episode;
         target.total_episode = source.total_episode;
+        target.episode_list = source.episode_list.clone();
     }
     fill_option(&mut target.resource_type, &source.resource_type);
     fill_option(&mut target.resource_pix, &source.resource_pix);
     fill_option(&mut target.resource_team, &source.resource_team);
     fill_option(&mut target.customization, &source.customization);
+    fill_option(&mut target.content_variant, &source.content_variant);
     fill_option(&mut target.resource_effect, &source.resource_effect);
     fill_option(&mut target.web_source, &source.web_source);
     fill_option(&mut target.video_encode, &source.video_encode);
@@ -3315,11 +3743,11 @@ fn strip_crc32_checksum(value: &str) -> String {
         .to_string()
 }
 
-/// 提取视频位深。
+/// 提取视频位深（兼容 10bit 与动漫 Ma10p/Hi10p profile 写法）。
 fn extract_video_bit(value: &str) -> Option<String> {
     VIDEO_BIT_RE
         .captures(value)
-        .and_then(|cap| cap.name("bit"))
+        .and_then(|cap| cap.name("bit").or_else(|| cap.name("profile_bit")))
         .map(|item| format!("{}bit", item.as_str()))
 }
 
@@ -3359,7 +3787,7 @@ pub(super) fn to_title_case(value: &str) -> String {
 }
 
 /// 中文数字转整数，覆盖季集解析常用范围；发生整数溢出时返回 None。
-pub(super) fn cn_number_to_i64(value: &str) -> Option<i64> {
+pub(crate) fn cn_number_to_i64(value: &str) -> Option<i64> {
     let value = value.trim();
     if value.is_empty() {
         return None;
@@ -3570,7 +3998,10 @@ pub(super) fn build_release_group_regex(groups: &str) -> Option<Regex> {
     if groups.is_empty() {
         return None;
     }
-    let pattern = format!(r"(?i)([-@\[￡【&])((?:{}))($|[@.\s\]\[】&])", groups);
+    let pattern = format!(
+        r"(?i)([-@\[￡【&])((?:{}))($|[@.\s\]\[】&]|-(?:Part|CD|Disc|DVD)(?:\d+|[ABC]|I{{1,3}})(?![A-Za-z0-9]))",
+        groups
+    );
     if let Ok(compiled) = Regex::new(&pattern) {
         return Some(compiled);
     }
@@ -3590,7 +4021,7 @@ pub(super) fn build_release_group_regex(groups: &str) -> Option<Regex> {
         return None;
     }
     let fallback = format!(
-        r"(?i)([-@\[￡【&])((?:{}))($|[@.\s\]\[】&])",
+        r"(?i)([-@\[￡【&])((?:{}))($|[@.\s\]\[】&]|-(?:Part|CD|Disc|DVD)(?:\d+|[ABC]|I{{1,3}})(?![A-Za-z0-9]))",
         sanitized.join("|")
     );
     Regex::new(&fallback).ok()
@@ -4895,5 +5326,513 @@ mod tests {
             true,
         );
         assert_eq!(ddp_51.audio_encode.as_deref(), Some("DDP 5.1"));
+    }
+
+    /// 验证 4 位年份季号不被截断为 3 位，且不误伤 S1080/S2160 等非年份数字。
+    #[test]
+    fn supports_four_digit_year_seasons_without_truncation() {
+        let options = ParseOptions::empty();
+
+        let h6_2024 = build_meta_info(
+            "H!6 S2024 2024 2160p WEB-DL H265 AAC-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(h6_2024.media_type, "电视剧");
+        assert_eq!(h6_2024.begin_season, Some(2024));
+        assert_eq!(h6_2024.year.as_deref(), Some("2024"));
+
+        let h6_2025 = build_meta_info(
+            "H!6 S2025 2025 2160p WEB-DL H265 AAC-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(h6_2025.begin_season, Some(2025));
+        assert_eq!(h6_2025.year.as_deref(), Some("2025"));
+
+        let sat_2026 = build_meta_info(
+            "Hello Saturday S2026E47 2026 2160p WEB-DL H265 AAC-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(sat_2026.begin_season, Some(2026));
+        assert_eq!(sat_2026.begin_episode, Some(47));
+        assert_eq!(sat_2026.year.as_deref(), Some("2026"));
+
+        let single_ep = build_meta_info(
+            "Hello Saturday S2026E5 2026 2160p WEB-DL H265 AAC-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(single_ep.begin_season, Some(2026));
+        assert_eq!(single_ep.begin_episode, Some(5));
+
+        let tight_variant = build_meta_info(
+            "Hello Saturday S2026E04Preview 2026 2160p WEB-DL H265-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(tight_variant.begin_season, Some(2026));
+        assert_eq!(tight_variant.begin_episode, Some(4));
+        assert_eq!(tight_variant.content_variant.as_deref(), Some("Preview"));
+
+        // 非年份 4 位数字（如 S1080 / S2160）不得被误识别为季号或截断为 S108。
+        let non_year = build_meta_info(
+            "Sample Show S1080 2025 1080p WEB-DL H265-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(non_year.begin_season, None);
+
+        // 目录名 Season 2025 直接解析与路径合并均应得到 2025 季。
+        let season_dir = build_meta_info("Season 2025", None, &options, true);
+        assert_eq!(season_dir.begin_season, Some(2025));
+
+        let path_options = ParseOptions::cached(
+            Vec::new(),
+            vec![".mkv".to_string()],
+            String::new(),
+            Vec::new(),
+            HashMap::new(),
+        );
+        let path_meta = build_meta_path("/media/H!6/Season 2025/12.mkv", &path_options);
+        assert_eq!(path_meta.begin_season, Some(2025));
+        assert_eq!(path_meta.begin_episode, Some(12));
+    }
+
+    /// 验证 Phase 3 观众站 11,259 条红队压测检出的全部 P0/P1 修复。
+    #[test]
+    fn phase3_audiences_redteam_p0_p1_regressions() {
+        let mut platforms = HashMap::new();
+        platforms.insert("DISC".to_string(), "Discovery Channel".to_string());
+        platforms.insert("AMZN".to_string(), "Amazon".to_string());
+        platforms.insert("NF".to_string(), "Netflix".to_string());
+        let options = ParseOptions::cached(
+            Vec::new(),
+            vec![".mkv".to_string()],
+            String::new(),
+            Vec::new(),
+            platforms,
+        );
+
+        // 1. 裸 DISC 不再误判 part 并还原 Discovery Channel
+        let disc = build_meta_info(
+            "Beat Bobby Flay S45E02 1080p DISC WEB-DL AAC 2.0 H.264-RAWR",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(disc.part, None);
+        assert_eq!(disc.web_source.as_deref(), Some("Discovery Channel"));
+
+        // 2. is_pinyin_like 收紧与描述前缀清洗
+        let ranma = build_meta_info(
+            "Ranma 1-2 S03E10 2024 1080p WEB-DL H264 AAC-GROUP",
+            Some("乱马1/2 [第三季 第10集]"),
+            &options,
+            true,
+        );
+        assert_eq!(ranma.cn_name, None);
+
+        let running_man = build_meta_info(
+            "Running Man S01 2020 1080p friDay WEB-DL H264 AAC-DramaS@ADWeb",
+            Some("韩综 Running Man / 런닝맨 20220123期-20240107期"),
+            &options,
+            true,
+        );
+        assert_eq!(running_man.cn_name, None);
+        assert_eq!(running_man.en_name.as_deref(), Some("Running Man"));
+
+        let shame = build_meta_info(
+            "Shame 1968 1080p BluRay x264-GROUP",
+            Some("羞耻 / Shame"),
+            &options,
+            true,
+        );
+        assert_eq!(shame.cn_name, None);
+
+        let feizhi = build_meta_info(
+            "Fei Zhi Bai Ke S01E180 2026 1080p WEB-DL H265-ADWeb",
+            Some("[连载] 肥志百科 / Fei Zhi Bai Ke 第180集"),
+            &options,
+            true,
+        );
+        assert_eq!(feizhi.cn_name.as_deref(), Some("肥志百科"));
+
+        let lingtian = build_meta_info(
+            "Ling Tian Du Zun S01E10 2026 2160p WEB-DL H265-ADWeb",
+            Some("[国创连载] 凌天独尊 / Ling Tian Du Zun 第10集"),
+            &options,
+            true,
+        );
+        assert_eq!(lingtian.cn_name.as_deref(), Some("凌天独尊"));
+
+        // 3. 标准 SxxExx 美剧不被单集名中的 " - 8 " 劫持到动漫解析
+        let chosen = build_meta_info(
+            "The Chosen S06E06E07 00am - 8 30am 2160p AMZN WEB-DL DDP 5.1 H.265-FLUX",
+            Some("拣选 第一季"),
+            &options,
+            true,
+        );
+        assert_eq!(chosen.kind, "video");
+        assert_eq!(chosen.begin_season, Some(6));
+        assert_eq!(chosen.begin_episode, Some(6));
+        assert_eq!(chosen.end_episode, Some(7));
+        assert_eq!(chosen.web_source.as_deref(), Some("Amazon"));
+        assert_eq!(chosen.audio_encode.as_deref(), Some("DDP 5.1"));
+
+        // 4. 副标题误判集合：星战译名不转 TV、Vol.1-9 Fin 不当集数、全季包星号备注不劫持
+        let sw = build_meta_info(
+            "Star Wars 1977 2160p DSNP WEB-DL DDP 5.1 H.265-FLUX",
+            Some("星球大战 / 星球大战第四集：新希望"),
+            &options,
+            true,
+        );
+        assert_ne!(sw.media_type, "电视剧");
+        assert_eq!(sw.begin_episode, None);
+
+        let sw_ep6 = build_meta_info(
+            "Star Wars: Episode VI - Return of the Jedi 1983 1080p BluRay x264-GROUP",
+            Some("星球大战第六集：武士复仇"),
+            &options,
+            true,
+        );
+        assert_ne!(sw_ep6.media_type, "电视剧");
+        assert_eq!(
+            sw_ep6.en_name.as_deref(),
+            Some("Star Wars: Episode Vi Return Of The Jedi")
+        );
+
+        let vol_bd = build_meta_info(
+            "ReZero S01 2016 1080p BluRay AVC-GROUP",
+            Some("从零开始 | Vol.1-9 Fin + CDx2"),
+            &options,
+            true,
+        );
+        assert_eq!(vol_bd.begin_episode, None);
+        assert_eq!(vol_bd.end_episode, None);
+
+        let star_note = build_meta_info(
+            "Only You S2025 2010 2160p WEB-DL H265 AAC-ADWeb",
+            Some("非你莫属 2025年度 全103期 *第25集为1080p* *酷喵TV*"),
+            &options,
+            true,
+        );
+        assert_eq!(star_note.begin_episode, None);
+        assert_eq!(star_note.total_episode, 103);
+
+        // 5. 音轨/技术区裸数字不转 TV，DDP 5.1H.264 粘连与 end_episode 防误吞
+        let dd_plus = build_meta_info(
+            "La bola negra 2026 1080p WEB-DL x26 DD+ 5.14-BAPTISTERIO",
+            None,
+            &options,
+            true,
+        );
+        assert_ne!(dd_plus.media_type, "电视剧");
+        assert_eq!(dd_plus.begin_episode, None);
+
+        let glued = build_meta_info(
+            "The Devils Plan S01 1080p NF WEB-DL DDP 5.1H.264-MARK",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(glued.begin_episode, None);
+        assert_eq!(glued.video_encode.as_deref(), Some("H264"));
+        assert_eq!(glued.audio_encode.as_deref(), Some("DDP 5.1"));
+
+        let top13 = build_meta_info(
+            "The Voice 2011 S30E12 Live Top 13 1080p AMZN WEB-DL DDP 5.1 H.264-RAWR",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(top13.begin_episode, Some(12));
+        assert_eq!(top13.end_episode, None);
+
+        let ep100 = build_meta_info(
+            "Infinity and Beyond S06E01 100 2026 2160p MGTV WEB-DL H264 AAC-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(ep100.begin_episode, Some(1));
+        assert_eq!(ep100.end_episode, None);
+        assert_eq!(ep100.content_variant.as_deref(), Some("100"));
+
+        // 6. 14TH 与 ZJTV-4K / CCTV-4K 不削空片名
+        let doc_14th = build_meta_info(
+            "14TH 2026 1080p NF WEB-DL DDP 5.1 H.264-FLUX",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(doc_14th.en_name.as_deref(), Some("14th"));
+
+        let zjtv = build_meta_info(
+            "ZJTV-4K Irreplaceable 2026 S01 Complete 2160p WEB-DL H265-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(zjtv.en_name.as_deref(), Some("Irreplaceable"));
+        assert_eq!(zjtv.resource_pix.as_deref(), Some("2160p"));
+
+        // 7. UHD BluRay REMUX 词序、Season N SxxExx、4K Remastered、音轨与特效
+        let uhd_order = build_meta_info(
+            "Sample Movie 2024 2160p BluRay Remux UHD HEVC-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(uhd_order.resource_type.as_deref(), Some("UHD BluRay REMUX"));
+
+        let good_partner = build_meta_info(
+            "Good Partner Season 2 S01E05 2026 1080p WEB-DL H264 AAC-ADWeb",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(good_partner.begin_season, Some(2));
+        assert_eq!(good_partner.begin_episode, Some(5));
+        assert_eq!(good_partner.en_name.as_deref(), Some("Good Partner"));
+
+        let remastered = build_meta_info(
+            "A Better Tomorrow 1986 4K Remastered 1080p Blu-ray AVC DTS-HD 7.1-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(remastered.resource_pix.as_deref(), Some("1080p"));
+
+        let ddpa = build_meta_info(
+            "Nocturne S01E01 2026 2160p ATVP WEB-DL DDPA 5.1 H.265-FLUX",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(ddpa.audio_encode.as_deref(), Some("DDPA 5.1"));
+
+        let dtsx_colon = build_meta_info(
+            "Movie 2024 2160p BluRay HEVC DTS:X 7.1-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dtsx_colon.audio_encode.as_deref(), Some("DTS:X 7.1"));
+
+        let dtsx_dash = build_meta_info(
+            "Movie 2024 2160p BluRay HEVC DTS-X 7.1-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dtsx_dash.audio_encode.as_deref(), Some("DTS-X 7.1"));
+
+        let hdma = build_meta_info(
+            "Roots 1977 1080p Blu-ray AVC DTS-HDMA 2.0-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(hdma.audio_encode.as_deref(), Some("DTS-HDMA 2.0"));
+
+        let hdma51 = build_meta_info(
+            "Movie 2024 1080p Blu-ray AVC DTS-HDMA5.1-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(hdma51.audio_encode.as_deref(), Some("DTS-HDMA 5.1"));
+
+        let pcm = build_meta_info(
+            "Movie 1963 1080p BluRay AVC PCM 1.0-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(pcm.audio_encode.as_deref(), Some("PCM 1.0"));
+
+        let mp2 = build_meta_info("Doc 2024 1080p HDTV H264 MP2-GROUP", None, &options, true);
+        assert_eq!(mp2.audio_encode.as_deref(), Some("MP2"));
+
+        let frds_ac3 = build_meta_info(
+            "9-1-1 S01 2018 1080p BluRay x265 10bit AC3￡cXcY@FRDS",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(frds_ac3.audio_encode.as_deref(), Some("AC3"));
+
+        let dvhdr = build_meta_info(
+            "Movie 2025 2160p WEB-DL DVHDR10+ H265-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dvhdr.resource_effect.as_deref(), Some("HDR10+ DV"));
+
+        let stereo = build_meta_info(
+            "Movie 2020 1080p BluRay 2D+3D AVC-GROUP",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(stereo.resource_effect.as_deref(), Some("3D"));
+    }
+
+    #[test]
+    fn dual_hardening_part_bluray_brackets_idempotence_and_subtitles() {
+        let mut platforms = HashMap::new();
+        platforms.insert("MGTV".to_string(), "MGTV".to_string());
+        let rg = build_release_group_regex(r"ADWeb|Audies|WiKi|LoliHouse|ANi|SweetSub|VCB-Studio");
+        let options = ParseOptions {
+            custom_words: Default::default(),
+            media_exts: [".mkv", ".mp4", ".srt", ".ass"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            release_group_regex: rg,
+            customization_regex: None,
+            content_variant_rules: Default::default(),
+            streaming_platforms: std::sync::Arc::new(platforms),
+        };
+
+        // 1. 中文上下集 part
+        let up = build_meta_info(
+            "现在就出发 第四季 第03期上 2160p.WEB-DL-ADWeb.mkv",
+            None,
+            &options,
+            true,
+        );
+        let down = build_meta_info(
+            "现在就出发 第四季 第03期下 2160p.WEB-DL-ADWeb.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(up.begin_season, Some(4));
+        assert_eq!(up.begin_episode, Some(3));
+        assert_eq!(up.part.as_deref(), Some("Part1"));
+        assert_eq!(down.part.as_deref(), Some("Part2"));
+
+        // 2. 蓝光原盘目录 BREAKING_BAD_S01D02
+        let bdmv = build_meta_info("BREAKING_BAD_S01D02", None, &options, true);
+        assert_eq!(bdmv.en_name.as_deref(), Some("Breaking Bad"));
+        assert_eq!(bdmv.begin_season, Some(1));
+        assert_eq!(bdmv.part.as_deref(), Some("Disc2"));
+        assert_eq!(bdmv.media_type, "电视剧");
+
+        // 3. [2160p] [100] 不误走 MetaAnime 丢平台与音轨
+        let variety_100 = build_meta_info(
+            "声生不息 - S06E01 - [2160p] [100].MGTV.WEB-DL.H265.DDP.2.0-ADWeb.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(variety_100.kind, "video");
+        assert_eq!(variety_100.web_source.as_deref(), Some("MGTV"));
+        assert_eq!(variety_100.audio_encode.as_deref(), Some("DDP 2.0"));
+        assert_eq!(variety_100.content_variant.as_deref(), Some("100"));
+
+        // 4. [Oshi no Ko] 与 【我推的孩子】 保留技术字段
+        let oshi = build_meta_info(
+            "[Oshi no Ko] S01E01 1080p WEB-DL H265.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(oshi.en_name.as_deref(), Some("Oshi No Ko"));
+        assert_eq!(oshi.resource_type.as_deref(), Some("WEB-DL"));
+        assert_eq!(oshi.video_encode.as_deref(), Some("H265"));
+
+        let oshi_cn = build_meta_path(
+            "/tv/【我推的孩子】 (2023)/Season 01/【我推的孩子】 - S01E01 - [1080p].WEB-DL.H265.mkv",
+            &options,
+        );
+        assert_eq!(oshi_cn.cn_name.as_deref(), Some("我推的孩子"));
+        assert_eq!(oshi_cn.resource_pix.as_deref(), Some("1080p"));
+        assert_eq!(oshi_cn.resource_type.as_deref(), Some("WEB-DL"));
+        assert_eq!(oshi_cn.video_encode.as_deref(), Some("H265"));
+
+        // 5. [ANi] One Piece 航海王 & [LoliHouse] 葬送的芙莉莲 - 12.5 & Mob Psycho 100
+        let one_piece = build_meta_info(
+            "[ANi] One Piece 航海王 - 1120 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(one_piece.cn_name.as_deref(), Some("航海王"));
+        assert_eq!(one_piece.en_name.as_deref(), Some("One Piece"));
+        assert_eq!(one_piece.begin_episode, Some(1120));
+
+        let frieren = build_meta_info(
+            "[LoliHouse] 葬送的芙莉莲 - 12.5 [1080p].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(frieren.cn_name.as_deref(), Some("葬送的芙莉莲"));
+        assert_eq!(frieren.begin_episode, None);
+
+        let mob = build_meta_info("Mob Psycho 100 [01][1080p].mkv", None, &options, true);
+        assert_eq!(mob.en_name.as_deref(), Some("Mob Psycho 100"));
+        assert_eq!(mob.begin_episode, Some(1));
+
+        // 6. 二次整理幂等：-WiKi-Part1 / DoVi.HDR10Plus / .DIY. / 末尾 {tmdb-ID} / 字幕后缀 / Ma10p
+        let part_rg = build_meta_info(
+            "泰坦尼克号 (1997) {tmdb-597} - [2160p].UHD.BluRay.x265.10bit-WiKi-Part1.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(part_rg.resource_team.as_deref(), Some("WiKi"));
+        assert_eq!(part_rg.part.as_deref(), Some("Part1"));
+
+        let eff1 = build_meta_info(
+            "Movie.2025.2160p.WEB-DL.DoVi.HDR10Plus.H265-ADWeb.mkv",
+            None,
+            &options,
+            true,
+        );
+        let eff2 = build_meta_info(
+            "Movie.2025.2160p.WEB-DL.HDR10Plus.DoVi.H265-ADWeb.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(eff1.resource_effect, eff2.resource_effect);
+        assert_eq!(eff1.resource_effect.as_deref(), Some("HDR10Plus DoVi"));
+
+        let diy = build_meta_info(
+            "Show.2025.2160p.UHD.BluRay.REMUX.DIY.x265-Audies.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(diy.resource_type.as_deref(), Some("UHD BluRay REMUX DIY"));
+
+        let multi_tmdb = find_explicit_metainfo("片名 {tmdb-99999} (2025) {tmdb-11111}");
+        assert_eq!(multi_tmdb.tmdbid.as_deref(), Some("11111"));
+
+        let sub_chi = build_meta_path(
+            "/tv/大侦探 (2016) {tmdb-71546}/Season 10/大侦探 - S10E01 - [2160p] [Airport].default.chi.zh-cn.ass",
+            &options,
+        );
+        assert_eq!(sub_chi.content_variant.as_deref(), Some("Airport"));
+
+        let ma10p = build_meta_info(
+            "[VCB-Studio] Jujutsu Kaisen [01][Ma10p_1080p][x265_flac].mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(ma10p.video_bit.as_deref(), Some("10bit"));
     }
 }

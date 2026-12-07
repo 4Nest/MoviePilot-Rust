@@ -5,8 +5,8 @@ use crate::bindings::python::{
     py_any_to_string_list,
 };
 use crate::filter::{
-    filter_torrents, parse_filter_rule, FilterGroup, MediaSnapshot, RuleExpr, RuleMatcher,
-    RuleSpec, TorrentSnapshot,
+    filter_torrents, parse_filter_rule, FilterGroup, MediaSnapshot, RuleBranch, RuleExpr,
+    RuleMatcher, RuleSpec, TorrentSnapshot,
 };
 use chrono::{Local, NaiveDateTime};
 use pyo3::exceptions::PyValueError;
@@ -147,10 +147,25 @@ fn parse_rule_spec(rule: &Bound<'_, PyDict>) -> PyResult<RuleSpec> {
             }
         }
     }
+    let mut any_of = Vec::new();
+    if let Some(value) = rule.get_item("any_of")?.filter(|value| !value.is_none()) {
+        if let Ok(branches) = value.cast::<PyList>() {
+            for item in branches.iter() {
+                let Ok(branch_dict) = item.cast::<PyDict>() else {
+                    continue;
+                };
+                any_of.push(RuleBranch {
+                    include_all: get_string_list(branch_dict, "include_all")?,
+                    excludes: get_string_list(branch_dict, "exclude")?,
+                });
+            }
+        }
+    }
     Ok(RuleSpec {
         tmdb,
         includes: get_string_list(rule, "include")?,
         excludes: get_string_list(rule, "exclude")?,
+        any_of,
         size_range: get_optional_nonempty_string(rule, "size_range")?,
         seeders: get_optional_i64(rule, "seeders")?,
         download_factor: get_optional_f64(rule, "downloadvolumefactor")?,
@@ -200,7 +215,7 @@ fn parse_torrent_snapshot(
     ))
 }
 
-/// 从 Python MediaInfo 对象按需抽取 TMDB 规则引用的全部字段（支持 `@property` 与动态属性）。
+/// 从 Python MediaInfo 对象按需抽取 TMDB 规则引用的全部字段及各季集数元数据。
 fn parse_media_snapshot(
     mediainfo: Option<&Bound<'_, PyAny>>,
     tmdb_fields: &HashSet<String>,
@@ -215,7 +230,90 @@ fn parse_media_snapshot(
             values.insert(attr.clone(), attr_values);
         }
     }
-    Ok(MediaSnapshot::new(true, values))
+    let (is_tv, is_movie) = media_type_flags(media);
+    let default_season = media.getattr("season").ok().and_then(|value| {
+        (!value.is_none())
+            .then(|| value.extract::<i64>().ok())
+            .flatten()
+    });
+    let season_episode_counts = extract_season_episode_counts(media);
+    Ok(MediaSnapshot::new(true, values).with_episode_metadata(
+        is_tv,
+        is_movie,
+        default_season,
+        season_episode_counts,
+    ))
+}
+
+/// 抽取 MediaInfo.type 的剧集/电影标记（兼容 Enum.value 与字符串）。
+fn media_type_flags(media: &Bound<'_, PyAny>) -> (bool, bool) {
+    let Ok(raw_type) = media.getattr("type") else {
+        return (false, false);
+    };
+    if raw_type.is_none() {
+        return (false, false);
+    }
+    let text = raw_type
+        .getattr("value")
+        .ok()
+        .and_then(|v| v.extract::<String>().ok())
+        .or_else(|| raw_type.extract::<String>().ok())
+        .unwrap_or_default();
+    let lower = text.trim().to_ascii_lowercase();
+    let is_tv = text.trim() == "电视剧" || lower == "tv";
+    let is_movie = text.trim() == "电影" || lower == "movie";
+    (is_tv, is_movie)
+}
+
+/// 从 MediaInfo.seasons 与 MediaInfo.season_info 抽取每季真实集数映射。
+fn extract_season_episode_counts(media: &Bound<'_, PyAny>) -> HashMap<i64, i64> {
+    let mut counts: HashMap<i64, i64> = HashMap::new();
+    if let Ok(seasons_any) = media.getattr("seasons") {
+        if let Ok(dict) = seasons_any.cast::<PyDict>() {
+            for (raw_key, raw_val) in dict.iter() {
+                let season_num = raw_key.extract::<i64>().ok().or_else(|| {
+                    raw_key
+                        .str()
+                        .ok()
+                        .and_then(|s| s.to_str().ok()?.parse::<i64>().ok())
+                });
+                let Some(season_num) = season_num else {
+                    continue;
+                };
+                let ep_count = if let Ok(list) = raw_val.cast::<PyList>() {
+                    list.len() as i64
+                } else if let Ok(tuple) = raw_val.cast::<PyTuple>() {
+                    tuple.len() as i64
+                } else if let Ok(num) = raw_val.extract::<i64>() {
+                    num
+                } else if let Ok(len) = raw_val.len() {
+                    len as i64
+                } else {
+                    0
+                };
+                if ep_count > 0 {
+                    counts.insert(season_num, ep_count);
+                }
+            }
+        }
+    }
+    if let Ok(info_any) = media.getattr("season_info") {
+        if let Ok(list) = info_any.cast::<PyList>() {
+            for item in list.iter() {
+                let Ok(dict) = item.cast::<PyDict>() else {
+                    continue;
+                };
+                let season_num = get_optional_i64(dict, "season_number").ok().flatten();
+                let ep_count = get_optional_i64(dict, "episode_count").ok().flatten();
+                if let (Some(s_num), Some(ep)) = (season_num, ep_count) {
+                    if ep > 0 && ep > counts.get(&s_num).copied().unwrap_or(0) {
+                        counts.insert(s_num, ep);
+                    }
+                }
+            }
+        }
+    }
+    counts
 }
 
 /// 抽取媒体字段值并统一转为大写字符串列表，空列表与 falsy 值对齐 Python `if not info_value` 返回空列表。

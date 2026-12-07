@@ -1,15 +1,32 @@
 use super::expression::{parse_filter_rule, FilterError, FilterResult, RuleExpr};
-use super::model::{FilterGroup, MediaSnapshot, RuleMatcher, RuleSpec, TorrentSnapshot};
+use super::model::{
+    FilterGroup, MediaSnapshot, RuleBranch, RuleMatcher, RuleSpec, TorrentSnapshot,
+};
 use super::redos::has_regex_redos_risk;
-use crate::metainfo::{build_meta_info, ParseOptions};
+use crate::metainfo::{build_meta_info, cn_number_to_i64, ParseOptions};
 use crate::support::cache::BoundedCache;
 use fancy_regex::{Regex as FancyRegex, RegexBuilder as FancyRegexBuilder};
 use once_cell::sync::Lazy;
+use regex::Regex as LinearRegex;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 static REGEX_CACHE: Lazy<Mutex<BoundedCache<String, Option<FancyRegex>>>> =
     Lazy::new(|| Mutex::new(BoundedCache::new(256)));
+static ONGOING_PACK_EPISODE_RE: Lazy<LinearRegex> = Lazy::new(|| {
+    LinearRegex::new(
+        r"(?i)(?:更新至|更新到|更至)\s*(?:第\s*)?(?:EP?)?([0-9一二三四五六七八九十百零两兩〇]+)\s*[集话話期幕]",
+    )
+    .expect("valid ongoing pack episode regex")
+});
+static COMPLETE_PACK_HINT_RE: Lazy<LinearRegex> = Lazy::new(|| {
+    LinearRegex::new(r"(?i)(?:全集|全季|合集|(?:^|[^A-Za-z0-9])Complete(?:$|[^A-Za-z0-9]))")
+        .expect("valid complete pack hint regex")
+});
+static SIZE_HAS_UNIT_RE: Lazy<LinearRegex> = Lazy::new(|| {
+    LinearRegex::new(r"(?i)(?:\d+(?:\.\d*)?|\.\d+)\s*(?:[KMGT]i?B|[KMGT]|B)(?:$|[^A-Za-z0-9])")
+        .expect("valid size unit regex")
+});
 const SIZE_UNIT: f64 = 1024.0 * 1024.0;
 const REGEX_BACKTRACK_LIMIT: usize = 10_000;
 
@@ -27,18 +44,44 @@ struct FilterTrace {
 }
 
 enum TraceEvent {
-    RuleMissing { rule_name: String },
-    TmdbMatched { rule_name: String },
-    TmdbMismatch { rule_name: String },
-    IncludeMissing { includes: Vec<String> },
-    ExcludeMatched { exclude: String },
-    SizeMismatch { size_range: String },
-    SeedersMismatch { seeders: i64 },
-    DownloadFactorMismatch { download_factor: f64 },
-    PublishTimeBelow { min_minutes: f64 },
-    PublishTimeRangeMismatch { min_minutes: f64, max_minutes: f64 },
-    PriorityMatched { priority: i64 },
-    GroupMismatch { group_name: String },
+    RuleMissing {
+        rule_name: String,
+    },
+    TmdbMatched {
+        rule_name: String,
+    },
+    TmdbMismatch {
+        rule_name: String,
+    },
+    IncludeMissing {
+        includes: Vec<String>,
+    },
+    ExcludeMatched {
+        exclude: String,
+    },
+    SizeMismatch {
+        size_range: String,
+        episode_count: i64,
+    },
+    SeedersMismatch {
+        seeders: i64,
+    },
+    DownloadFactorMismatch {
+        download_factor: f64,
+    },
+    PublishTimeBelow {
+        min_minutes: f64,
+    },
+    PublishTimeRangeMismatch {
+        min_minutes: f64,
+        max_minutes: f64,
+    },
+    PriorityMatched {
+        priority: i64,
+    },
+    GroupMismatch {
+        group_name: String,
+    },
 }
 
 /// 对纯 Rust 快照执行完整过滤，并返回索引优先级和可选追踪消息。
@@ -117,14 +160,37 @@ impl FilterTrace {
                     torrent.site_name, torrent.title, exclude
                 )
             }
-            TraceEvent::SizeMismatch { size_range } => {
-                format!(
-                    "种子 {} - {} 大小 {} 不在范围 {}MB",
-                    torrent.site_name,
-                    torrent.title,
-                    format_filesize(torrent.size),
-                    size_range
-                )
+            TraceEvent::SizeMismatch {
+                size_range,
+                episode_count,
+            } => {
+                let unit_suffix = if SIZE_HAS_UNIT_RE.is_match(&size_range) {
+                    ""
+                } else {
+                    "MB"
+                };
+                if episode_count > 1 {
+                    let per_ep = torrent.size / (episode_count as f64);
+                    format!(
+                        "种子 {} - {} 大小 {}/集(总{}/{}集) 不在范围 {}{}",
+                        torrent.site_name,
+                        torrent.title,
+                        format_filesize(per_ep),
+                        format_filesize(torrent.size),
+                        episode_count,
+                        size_range,
+                        unit_suffix
+                    )
+                } else {
+                    format!(
+                        "种子 {} - {} 大小 {} 不在范围 {}{}",
+                        torrent.site_name,
+                        torrent.title,
+                        format_filesize(torrent.size),
+                        size_range,
+                        unit_suffix
+                    )
+                }
             }
             TraceEvent::SeedersMismatch { seeders } => {
                 format!(
@@ -366,6 +432,7 @@ fn match_rule(
     }
     let has_other_conditions = !rule.includes.is_empty()
         || !rule.excludes.is_empty()
+        || !rule.any_of.is_empty()
         || rule.size_range.is_some()
         || rule.seeders.is_some_and(|v| v > 0)
         || rule.download_factor.is_some()
@@ -407,10 +474,34 @@ fn match_rule(
             return Ok(false);
         }
     }
+    if !rule.any_of.is_empty() && !match_any_of_branches(&rule.any_of, &content) {
+        if let Some(trace) = trace.as_mut() {
+            trace.push(
+                torrent,
+                TraceEvent::IncludeMissing {
+                    includes: vec![rule_name.to_string()],
+                },
+            );
+        }
+        return Ok(false);
+    }
     if let Some(size_range) = rule.size_range.clone() {
-        if !match_size(torrent, &size_range, metainfo_options, episode_count_cache) {
+        let (matched, episode_count) = match_size(
+            torrent,
+            &size_range,
+            media,
+            metainfo_options,
+            episode_count_cache,
+        );
+        if !matched {
             if let Some(trace) = trace.as_mut() {
-                trace.push(torrent, TraceEvent::SizeMismatch { size_range });
+                trace.push(
+                    torrent,
+                    TraceEvent::SizeMismatch {
+                        size_range,
+                        episode_count,
+                    },
+                );
             }
             return Ok(false);
         }
@@ -445,6 +536,23 @@ fn match_rule(
     Ok(true)
 }
 
+/// 判断结构化 `any_of` 条件组是否至少命中一个有效分支（分支内 `include_all` 全满足且 `excludes` 全不命中）。
+fn match_any_of_branches(branches: &[RuleBranch], content: &str) -> bool {
+    branches.iter().any(|branch| {
+        if branch.include_all.is_empty() && branch.excludes.is_empty() {
+            return false;
+        }
+        branch
+            .include_all
+            .iter()
+            .all(|pattern| regex_search(pattern, content))
+            && !branch
+                .excludes
+                .iter()
+                .any(|pattern| regex_search(pattern, content))
+    })
+}
+
 /// 判断规则中的 TMDB 条件是否匹配媒体信息。
 fn match_tmdb_rule(rule: &RuleSpec, media: &MediaSnapshot) -> bool {
     if rule.tmdb.is_empty() || !media.available {
@@ -472,46 +580,86 @@ fn rule_match_content(rule: &RuleSpec, torrent: &TorrentSnapshot) -> String {
     content.join(" ")
 }
 
-/// 匹配大小范围，剧集按总集数折算单集大小。
+/// 从无单集号连载合集副标题中提取「更新至/更至 N 集/期」集数，仅用于体积折算兜底。
+fn extract_ongoing_pack_episode_count(subtitle: &str) -> Option<i64> {
+    if subtitle.is_empty() {
+        return None;
+    }
+    let cap = ONGOING_PACK_EPISODE_RE.captures(subtitle)?;
+    let raw = cap.get(1)?.as_str().trim();
+    let normalized = raw.replace(['两', '兩'], "二").replace('〇', "零");
+    let value = normalized
+        .parse::<i64>()
+        .ok()
+        .or_else(|| cn_number_to_i64(&normalized))?;
+    (1..=2000).contains(&value).then_some(value)
+}
+
+/// 推算种子用于单集体积折算的有效集数（与 Python `resolve_episode_count_for_size` 100% 对齐）。
+fn resolve_episode_count(
+    torrent: &TorrentSnapshot,
+    media: &MediaSnapshot,
+    metainfo_options: &ParseOptions,
+    episode_count_cache: &mut HashMap<String, i64>,
+) -> i64 {
+    let cache_key = format!("{}\n{}", torrent.title, torrent.description);
+    if let Some(&cached) = episode_count_cache.get(&cache_key) {
+        return cached.max(1);
+    }
+    let meta = build_meta_info(
+        torrent.title.as_str(),
+        Some(torrent.description.as_str()),
+        metainfo_options,
+        true,
+    );
+    let resolved = if meta.total_episode > 0 {
+        meta.total_episode
+    } else if meta.begin_episode.is_some() || meta.media_type == "电影" || media.is_movie {
+        1
+    } else if let Some(ongoing) = extract_ongoing_pack_episode_count(&torrent.description) {
+        ongoing
+    } else if meta.media_type == "电视剧" || media.is_tv {
+        let combined = format!("{} {}", torrent.title, torrent.description);
+        let has_complete = COMPLETE_PACK_HINT_RE.is_match(&combined);
+        media
+            .fallback_episode_count(meta.begin_season, meta.end_season, has_complete)
+            .unwrap_or(1)
+    } else {
+        1
+    }
+    .max(1);
+    episode_count_cache.insert(cache_key, resolved);
+    resolved
+}
+
+/// 匹配大小范围，剧集按总集数折算单集大小（无显式集数合集结合副标题与 MediaSnapshot 季集表兜底）。
 fn match_size(
     torrent: &TorrentSnapshot,
     size_range: &str,
+    media: &MediaSnapshot,
     metainfo_options: &ParseOptions,
     episode_count_cache: &mut HashMap<String, i64>,
-) -> bool {
+) -> (bool, i64) {
     if size_range.trim().is_empty() {
-        return true;
+        return (true, 1);
     }
-    let cache_key = format!("{}\n{}", torrent.title, torrent.description);
-    let episode_count = match episode_count_cache.get(&cache_key) {
-        Some(value) => *value,
-        None => {
-            let value = build_meta_info(
-                torrent.title.as_str(),
-                Some(torrent.description.as_str()),
-                metainfo_options,
-                true,
-            )
-            .total_episode;
-            episode_count_cache.insert(cache_key, value);
-            value
-        }
-    }
-    .max(1) as f64;
+    let episode_count =
+        resolve_episode_count(torrent, media, metainfo_options, episode_count_cache);
     let raw_size = if torrent.size.is_finite() && torrent.size >= 0.0 {
         torrent.size
     } else {
         0.0
     };
-    let torrent_size = raw_size / episode_count;
-    match parse_size_range(size_range) {
+    let torrent_size = raw_size / (episode_count as f64);
+    let matched = match parse_size_range(size_range) {
         SizeRange::Between(min, max) => min <= torrent_size && torrent_size <= max,
         SizeRange::Gte(min) => torrent_size >= min,
         SizeRange::Gt(min) => torrent_size > min,
         SizeRange::Lte(max) => torrent_size <= max,
         SizeRange::Lt(max) => torrent_size < max,
         SizeRange::Unknown => false,
-    }
+    };
+    (matched, episode_count)
 }
 
 enum SizeRange {
@@ -523,35 +671,78 @@ enum SizeRange {
     Unknown,
 }
 
-fn parse_non_negative_finite(value: &str) -> Option<f64> {
-    let parsed = value.trim().parse::<f64>().ok()?;
-    (parsed.is_finite() && parsed >= 0.0).then_some(parsed)
+/// 将单个非负体积值（默认 MB，支持 B/K/M/G/T 及其 B/iB 后缀）解析为字节数。
+fn parse_size_scalar_bytes(value: &str) -> Option<f64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed
+        .char_indices()
+        .find(|(_, ch)| ch.is_ascii_alphabetic())
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    // 保留科学计数法（如 1e3）中的 'e'/'E'，仅剥离末尾单位字母
+    let split_idx = if split_idx > 0
+        && trimmed[split_idx..].starts_with(['e', 'E'])
+        && trimmed[split_idx + 1..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit() || ch == '+' || ch == '-')
+    {
+        trimmed[split_idx + 1..]
+            .char_indices()
+            .find(|(_, ch)| ch.is_ascii_alphabetic())
+            .map(|(offset, _)| split_idx + 1 + offset)
+            .unwrap_or(trimmed.len())
+    } else {
+        split_idx
+    };
+    let num_str = trimmed[..split_idx].trim();
+    let unit_str = trimmed[split_idx..].trim().to_ascii_uppercase();
+    if num_str.is_empty() || num_str.starts_with('-') || num_str.starts_with('+') {
+        return None;
+    }
+    let factor = match unit_str.as_str() {
+        "" | "M" | "MB" | "MIB" => SIZE_UNIT,
+        "B" => 1.0,
+        "K" | "KB" | "KIB" => 1024.0,
+        "G" | "GB" | "GIB" => 1024.0_f64.powi(3),
+        "T" | "TB" | "TIB" => 1024.0_f64.powi(4),
+        _ => return None,
+    };
+    let parsed = num_str.parse::<f64>().ok()?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return None;
+    }
+    let total = parsed * factor;
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
-/// 解析大小规则（单位 MB），与 Python `_parse_size_range` 保持 100% 一致语义。
+/// 解析大小规则（默认 MB，支持单位后缀、单值最小阈值、比较符与区间），与 Python `parse_size_range` 100% 一致。
 fn parse_size_range(size_range: &str) -> SizeRange {
     let normalized = size_range.trim();
     if normalized.is_empty() {
         return SizeRange::Unknown;
     }
     if let Some(value) = normalized.strip_prefix(">=") {
-        return parse_non_negative_finite(value)
-            .map(|v| SizeRange::Gte(v * SIZE_UNIT))
+        return parse_size_scalar_bytes(value)
+            .map(SizeRange::Gte)
             .unwrap_or(SizeRange::Unknown);
     }
     if let Some(value) = normalized.strip_prefix('>') {
-        return parse_non_negative_finite(value)
-            .map(|v| SizeRange::Gt(v * SIZE_UNIT))
+        return parse_size_scalar_bytes(value)
+            .map(SizeRange::Gt)
             .unwrap_or(SizeRange::Unknown);
     }
     if let Some(value) = normalized.strip_prefix("<=") {
-        return parse_non_negative_finite(value)
-            .map(|v| SizeRange::Lte(v * SIZE_UNIT))
+        return parse_size_scalar_bytes(value)
+            .map(SizeRange::Lte)
             .unwrap_or(SizeRange::Unknown);
     }
     if let Some(value) = normalized.strip_prefix('<') {
-        return parse_non_negative_finite(value)
-            .map(|v| SizeRange::Lt(v * SIZE_UNIT))
+        return parse_size_scalar_bytes(value)
+            .map(SizeRange::Lt)
             .unwrap_or(SizeRange::Unknown);
     }
     if let Some((left, right)) = normalized.split_once('-') {
@@ -559,17 +750,21 @@ fn parse_size_range(size_range: &str) -> SizeRange {
         let right_str = right.trim();
         if !left_str.is_empty() && !right_str.is_empty() {
             if let (Some(mut min_val), Some(mut max_val)) = (
-                parse_non_negative_finite(left_str),
-                parse_non_negative_finite(right_str),
+                parse_size_scalar_bytes(left_str),
+                parse_size_scalar_bytes(right_str),
             ) {
                 if min_val > max_val {
                     std::mem::swap(&mut min_val, &mut max_val);
                 }
-                return SizeRange::Between(min_val * SIZE_UNIT, max_val * SIZE_UNIT);
+                return SizeRange::Between(min_val, max_val);
             }
         }
+        return SizeRange::Unknown;
     }
-    SizeRange::Unknown
+    // 单值最小体积阈值（如 "0"、"1000"、"1.5G" -> >= value）
+    parse_size_scalar_bytes(normalized)
+        .map(SizeRange::Gte)
+        .unwrap_or(SizeRange::Unknown)
 }
 
 /// 返回发布时间规则不匹配原因，供调试日志复用。
@@ -797,9 +992,81 @@ mod tests {
         // 5. 负值 >-10 / -10-200 拒绝且不抛错
         assert!(!check(">-10", &torrent_100));
         assert!(!check("-10-200", &torrent_100));
-        // 6. 非法单值/文本安全拒绝且不抛错
-        assert!(!check("100", &torrent_100));
+        // 6. 单值最小体积阈值与单位后缀支持；非法文本安全拒绝且不抛错
+        assert!(check("100", &torrent_100));
+        assert!(check("0", &torrent_100));
+        assert!(!check("120", &torrent_100));
+        assert!(check("50M-200M", &torrent_100));
+        assert!(check("0.05G-0.2GB", &torrent_100));
         assert!(!check(">=abc", &torrent_100));
+        assert!(!check("100-", &torrent_100));
+        assert!(!check("-100", &torrent_100));
+
+        // 7. 整季/多季合集按 MediaSnapshot 季集表兜底、副标题更新至集数与离散多集计数
+        let tv_media = MediaSnapshot::new(true, HashMap::new()).with_episode_metadata(
+            true,
+            false,
+            Some(1),
+            HashMap::from([(1, 7), (2, 13), (3, 13)]),
+        );
+        let check_with_media =
+            |range: &str, torrent: &TorrentSnapshot, m: &MediaSnapshot| -> bool {
+                let rules = HashMap::from([(
+                    "SZ".to_string(),
+                    RuleSpec {
+                        size_range: Some(range.to_string()),
+                        ..RuleSpec::default()
+                    },
+                )]);
+                let matcher = RuleMatcher::new(rules);
+                let groups = vec![FilterGroup::new("g".to_string(), "SZ".to_string()).unwrap()];
+                let (res, _) = filter_torrents(
+                    &groups,
+                    std::slice::from_ref(torrent),
+                    &matcher,
+                    m,
+                    &opts,
+                    false,
+                )
+                .expect("size_range should not error");
+                !res.is_empty()
+            };
+        // Breaking Bad S01 7集 30.29G -> 4.33G/集 命中 1G-8G
+        let s01_pack = make_torrent(
+            "Breaking Bad S01 2160p NF WEB-DL",
+            "绝命毒师 第一季",
+            &[],
+            30.29 * 1024.0,
+            0,
+        );
+        assert!(check_with_media("1G-8G", &s01_pack, &tv_media));
+        // S01-S03 33集 144G -> 4.36G/集 命中 1G-8G
+        let multi_season = make_torrent(
+            "Breaking Bad S01-S03 Complete 2160p",
+            "绝命毒师 第1-3季 全集",
+            &[],
+            144.0 * 1024.0,
+            0,
+        );
+        assert!(check_with_media("1G-8G", &multi_season, &tv_media));
+        // 连载副标题「更新至第18期」72G -> 4G/集 命中 1G-8G
+        let ongoing = make_torrent(
+            "Natural High S04 2026 2160p WEB-DL",
+            "现在就出发 第四季 更新至第18期",
+            &[],
+            72.0 * 1024.0,
+            0,
+        );
+        assert!(check_with_media("1G-8G", &ongoing, &media));
+        // 离散3集 S01E01E03E05 4.5G -> 1.5G/集 命中 1G-8G（不再按5集误算为0.9G）
+        let discrete = make_torrent(
+            "Test.Show.S01E01E03E05.2025.2160p.WEB-DL-ADWeb",
+            "",
+            &[],
+            4.5 * 1024.0,
+            0,
+        );
+        assert!(check_with_media("1G-8G", &discrete, &media));
     }
 
     #[test]
@@ -1017,5 +1284,55 @@ mod tests {
 
         let full = make_torrent("Movie 2026", "副标题", &["中字", "HDR"], 100.0, 0);
         assert_eq!(full.default_content(), "Movie 2026 副标题 中字 HDR");
+    }
+
+    #[test]
+    fn any_of_branches_support_and_exclude_without_backtrack_limit_issues() {
+        let opts = default_opts();
+        let media = MediaSnapshot::new(false, HashMap::new());
+        let matcher = RuleMatcher::new(HashMap::from([(
+            "DVP8".to_string(),
+            RuleSpec {
+                includes: vec![r"(?<![A-Za-z0-9])(?:DV|DoVi)(?![A-Za-z0-9])".to_string()],
+                excludes: vec![r"杜比p7".to_string()],
+                any_of: vec![
+                    // 空分支应忽略而不是放行任意种子
+                    RuleBranch::default(),
+                    RuleBranch {
+                        include_all: vec![r"WEB-DL".to_string(), r"HDR".to_string()],
+                        excludes: vec![r"REMUX".to_string()],
+                    },
+                    RuleBranch {
+                        include_all: vec![r"x265".to_string()],
+                        excludes: vec![r"WEB-DL".to_string(), r"REMUX".to_string()],
+                    },
+                ],
+                ..RuleSpec::default()
+            },
+        )]));
+        let group = FilterGroup::new("dvp8".to_string(), "DVP8".to_string()).unwrap();
+        let long_pad = "长副标题文本".repeat(600);
+        let torrents = vec![
+            make_torrent(
+                "Movie 2160p NF WEB-DL DV HDR H265",
+                &long_pad,
+                &[],
+                100.0,
+                0,
+            ),
+            make_torrent("Movie 2160p NF WEB-DL DV H265", &long_pad, &[], 100.0, 0),
+            make_torrent("Movie 2160p UHD BluRay x265 DV", &long_pad, &[], 100.0, 0),
+            make_torrent(
+                "Movie 2160p UHD BluRay x265 DoVi",
+                "杜比p7双层",
+                &[],
+                100.0,
+                0,
+            ),
+            make_torrent("Movie 2160p DSNP WEB-DL x265 DV", &long_pad, &[], 100.0, 0),
+        ];
+        let (res, _) =
+            filter_torrents(&[group], &torrents, &matcher, &media, &opts, false).unwrap();
+        assert_eq!(res, vec![(0, 100), (2, 100)]);
     }
 }

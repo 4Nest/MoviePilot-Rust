@@ -14,10 +14,17 @@ pub(crate) struct RuleMatcher {
 }
 
 #[derive(Clone, Default)]
+pub(crate) struct RuleBranch {
+    pub(crate) include_all: Vec<String>,
+    pub(crate) excludes: Vec<String>,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct RuleSpec {
     pub(crate) tmdb: HashMap<String, String>,
     pub(crate) includes: Vec<String>,
     pub(crate) excludes: Vec<String>,
+    pub(crate) any_of: Vec<RuleBranch>,
     pub(crate) size_range: Option<String>,
     pub(crate) seeders: Option<i64>,
     pub(crate) download_factor: Option<f64>,
@@ -41,6 +48,10 @@ pub(crate) struct TorrentSnapshot {
 pub(crate) struct MediaSnapshot {
     pub(super) available: bool,
     values: HashMap<String, Vec<String>>,
+    pub(super) is_tv: bool,
+    pub(super) is_movie: bool,
+    pub(super) default_season: Option<i64>,
+    pub(super) season_episode_counts: HashMap<i64, i64>,
 }
 
 impl FilterGroup {
@@ -154,7 +165,29 @@ impl TorrentSnapshot {
 impl MediaSnapshot {
     /// 从绑定层抽取的媒体字段创建纯 Rust 快照。
     pub(crate) fn new(available: bool, values: HashMap<String, Vec<String>>) -> Self {
-        Self { available, values }
+        Self {
+            available,
+            values,
+            is_tv: false,
+            is_movie: false,
+            default_season: None,
+            season_episode_counts: HashMap::new(),
+        }
+    }
+
+    /// 附加媒体类型与 TMDB 各季集数映射，供无显式集数整季/多季合集折算单集体积。
+    pub(crate) fn with_episode_metadata(
+        mut self,
+        is_tv: bool,
+        is_movie: bool,
+        default_season: Option<i64>,
+        season_episode_counts: HashMap<i64, i64>,
+    ) -> Self {
+        self.is_tv = is_tv;
+        self.is_movie = is_movie;
+        self.default_season = default_season;
+        self.season_episode_counts = season_episode_counts;
+        self
     }
 
     /// 判断 TMDB 字段是否包含任一目标值。
@@ -167,5 +200,58 @@ impl MediaSnapshot {
             .filter(|item| !item.is_empty())
             .map(|item| item.to_uppercase())
             .any(|value| info_values.iter().any(|info_value| info_value == &value))
+    }
+
+    /// 在无显式集数时基于 TMDB 季集表兜底推算整季或多季合集总集数。
+    pub(super) fn fallback_episode_count(
+        &self,
+        begin_season: Option<i64>,
+        end_season: Option<i64>,
+        has_complete_hint: bool,
+    ) -> Option<i64> {
+        if self.season_episode_counts.is_empty() {
+            return None;
+        }
+        if let Some(begin) = begin_season {
+            if let Some(end) = end_season {
+                if end >= begin {
+                    let multi_total: i64 = (begin..=end)
+                        .filter_map(|season| self.season_episode_counts.get(&season).copied())
+                        .filter(|count| *count > 0)
+                        .sum();
+                    if multi_total > 0 {
+                        return Some(multi_total);
+                    }
+                }
+            }
+            if let Some(&single) = self.season_episode_counts.get(&begin) {
+                if single > 0 {
+                    return Some(single);
+                }
+            }
+        }
+        if let Some(default_season) = self.default_season {
+            if let Some(&count) = self.season_episode_counts.get(&default_season) {
+                if count > 0 {
+                    return Some(count);
+                }
+            }
+        }
+        let regular: Vec<i64> = self
+            .season_episode_counts
+            .iter()
+            .filter(|(&season, &count)| season > 0 && count > 0)
+            .map(|(_, &count)| count)
+            .collect();
+        if regular.len() == 1 {
+            return Some(regular[0]);
+        }
+        if has_complete_hint && !regular.is_empty() {
+            let sum: i64 = regular.into_iter().sum();
+            if sum > 0 {
+                return Some(sum);
+            }
+        }
+        None
     }
 }

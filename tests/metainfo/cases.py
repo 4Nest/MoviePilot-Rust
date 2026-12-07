@@ -846,7 +846,7 @@ meta_cases = [{
         "restype": "WEB-DL",
         "pix": "1080p",
         "video_codec": "x265",
-        "audio_codec": "",
+        "audio_codec": "AC3",
         "fps": None
     }
 }, {
@@ -895,7 +895,7 @@ meta_cases = [{
         "season": "",
         "episode": "",
         "restype": "BluRay",
-        "pix": "4k",
+        "pix": "1080p",
         "video_codec": "x264",
         "audio_codec": "DTS",
         "fps": None
@@ -931,7 +931,7 @@ meta_cases = [{
         "restype": "WEB-DL",
         "pix": "1080p",
         "video_codec": "x265",
-        "audio_codec": "",
+        "audio_codec": "AC3",
         "fps": None
     }
 }, {

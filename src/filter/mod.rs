@@ -5,4 +5,6 @@ pub(crate) mod redos;
 
 pub(crate) use engine::filter_torrents;
 pub(crate) use expression::{parse_filter_rule, RuleExpr};
-pub(crate) use model::{FilterGroup, MediaSnapshot, RuleMatcher, RuleSpec, TorrentSnapshot};
+pub(crate) use model::{
+    FilterGroup, MediaSnapshot, RuleBranch, RuleMatcher, RuleSpec, TorrentSnapshot,
+};

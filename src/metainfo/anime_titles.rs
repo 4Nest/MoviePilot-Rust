@@ -25,7 +25,7 @@ static CATEGORY_PREFIX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(?:\d{4}年)?\d{1,2}月(?:新番|番)\s*").unwrap());
 static BOUNDARY: Lazy<Regex> = Lazy::new(|| {
     Regex::new(concat!(
-        r"(?i)\s+-\s+\d{1,4}(?:v\d+)?(?:\s|$)|",
+        r"(?i)\s+-\s+\d{1,4}(?:\.\d{1,2}|v\d+)?(?:\s|$)|",
         r"(?:^|\s)S\d{1,4}E\d{1,4}|第\s*\d{1,4}\s*[集话話]|",
         r"(?:^|\s)(?:8|10|12)[- ]?bit\b|",
         r"(?:^|\s)(?:BDRip|BDRemux|BluRay|WEB[- .]?DL|WEBRip)\b|",
@@ -51,6 +51,9 @@ static YEAR: Lazy<Regex> =
 static EXPLICIT_SEASON: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bS\d{1,4}E\d{1,4}").unwrap());
 static MIXED_ALIAS: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(.+[\p{Han}])\s+([A-Za-z][A-Za-z\s'-]+)$").unwrap());
+static MIXED_LATIN_CN_ALIAS: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"^([A-Za-z][A-Za-z\s'-]{2,}?)\s+([\p{Han}][\p{Han}\d！!？?：:·・]*)$").unwrap()
+});
 static TECH: Lazy<Regex> = Lazy::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:\d{3,4}[pi]|\d{3,4}x\d{3,4}|WEB[- .]?DL|WEBRip|BluRay|BDRip|",
@@ -136,9 +139,22 @@ pub(super) fn restore_explicit_episode(meta: &mut MetaResult, title: &str) {
             return;
         }
     }
-    meta.begin_season = Some(season);
-    meta.end_season = None;
-    meta.total_season = 1;
+    // 若标题在显式 SxxExx 之前已出现 "Season N" 且已被解析为真实季号（如 Good Partner Season 2 S01E05），
+    // 保留该季号不回退为 S01。
+    let before_se = &title[..cap.get(0).unwrap().start()];
+    let keep_existing_season = meta.begin_season.is_some_and(|existing| {
+        existing != season
+            && SEASON.captures_iter(before_se).any(|sc| {
+                sc.get(2)
+                    .and_then(|m| m.as_str().parse::<i64>().ok())
+                    .is_some_and(|parsed| parsed == existing)
+            })
+    });
+    if !keep_existing_season {
+        meta.begin_season = Some(season);
+        meta.end_season = None;
+        meta.total_season = 1;
+    }
     meta.begin_episode = Some(episode);
     meta.end_episode = end_episode.filter(|end| *end > episode);
     meta.total_episode = meta.end_episode.map_or(1, |end| end - episode + 1);
@@ -376,6 +392,21 @@ pub(super) fn restore_names(meta: &mut MetaResult, title: &str) -> bool {
             }) {
                 chinese.get_or_insert_with(|| cap[1].trim().to_string());
                 latin = Some(cap[2].trim().to_string());
+            } else if let Some(cap) = MIXED_LATIN_CN_ALIAS.captures(name).filter(|cap| {
+                let latin_part = cap[1].trim();
+                let has_other_latin_alias =
+                    names.iter().flat_map(|part| part.split('/')).any(|part| {
+                        !part.chars().any(is_chinese_char)
+                            && part.chars().any(|ch| ch.is_ascii_alphabetic())
+                    });
+                !has_other_latin_alias
+                    && latin_part.len() >= 3
+                    && !latin_part.contains(':')
+                    && latin_part.chars().any(|ch| ch.is_ascii_lowercase())
+                    && cap[2].chars().filter(|&ch| is_chinese_char(ch)).count() >= 2
+            }) {
+                latin = Some(cap[1].trim().to_string());
+                chinese.get_or_insert_with(|| cap[2].trim().to_string());
             } else {
                 chinese.get_or_insert_with(|| name.to_string());
             }
