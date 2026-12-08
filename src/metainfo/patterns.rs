@@ -36,7 +36,7 @@ pub(super) static LEADING_CHANNEL_PIX_RE: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 pub(super) static CHANNEL_CODEC_GLUE_RE: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"(?<=\b[2567]\.[01])(?=[HhXx]\.?26[45](?![0-9]))")
+    RegexBuilder::new(r"(?<=[0-9]\.[0-9])(?=[HhXx]\.?26[45](?![0-9]))")
         .build()
         .unwrap()
 });
@@ -196,7 +196,7 @@ pub(super) static DIY_RE: Lazy<Regex> = Lazy::new(|| {
 });
 pub(super) static DIY_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
     RegexBuilder::new(
-        r"-DIY@|Blu[\s._\-]?Ray(?:[\s._\-]+REMUX)?[\s._\-]+DIY(?=$|[\s._\-\[\]()【】])",
+        r"-DIY@|Blu[\s._\-]?Ray(?:[\s._\-]+(?:UHD|REMUX)){0,2}[\s._\-]+DIY(?=$|[\s._\-\[\]()【】])",
     )
     .case_insensitive(true)
     .build()
@@ -298,13 +298,13 @@ pub(super) static RESOURCES_PIX_PATTERN2: Lazy<Regex> = Lazy::new(|| {
         .unwrap()
 });
 pub(super) static VIDEO_ENCODE_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"(^(H26[45])$|^(x26[45])$|^AVC$|^HEVC$|^VC\d?$|^MPEG\d?$|^Xvid$|^DivX$|^AV1$|^HDR\d*$|^AVS(\+|[23])$)")
+    RegexBuilder::new(r"(^(H26[45])$|^(x26[45])$|^AVC$|^HEVC$|^VC\d?$|^MPEG\d?$|^Xvid$|^DivX$|^AV1$|^VP9$|^HDR\d*$|^AVS(\+|[23])$)")
         .case_insensitive(true)
         .build()
         .unwrap()
 });
 pub(super) static AUDIO_ENCODE_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    RegexBuilder::new(r"(^DTS:?X$|^DTS\d?$|^DTSHD$|^DTSHDMA$|^HDMA\d?$|^Atmos$|^TrueHD\d?$|^AC3$|^\dAudios?$|^DDPA\d?$|^DDP\d?$|^DD\+\d?$|^DD\d?$|^LPCM\d?$|^PCM\d?$|^MP2\d?$|^AAC\d?$|^FLAC\d?$|^HD\d?$|^MA\d?$|^HR\d?$|^Opus\d?$|^Vorbis\d?$|^AV[3S]A$)")
+    RegexBuilder::new(r"(^DTS:?X$|^DTS\d?$|^DTSHD$|^DTSHDMA$|^HDMA\d?$|^Atmos$|^TrueHD\d?$|^EAC3$|^AC3$|^\dAudios?$|^DDPA\d?$|^DDP\d?$|^DD\+\d?$|^DD\d?$|^LPCM\d?$|^PCM\d?$|^MP2\d?$|^MP3$|^AAC\d?$|^FLAC\d?$|^ALAC\d?$|^HD\d?$|^MA\d?$|^HR\d?$|^Opus\d?$|^Vorbis\d?$|^AV[3S]A$)")
         .case_insensitive(true)
         .build()
         .unwrap()

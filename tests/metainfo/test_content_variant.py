@@ -357,3 +357,76 @@ class TestContentVariantAndYearSeason(unittest.TestCase):
             "[VCB-Studio] Jujutsu Kaisen [01][Ma10p_1080p][x265_flac].mkv", None, options
         )
         self.assertEqual(ma10p["video_bit"], "10bit")
+
+    def test_audit_six_deterministic_fixes(self):
+        options = build_options()
+
+        # 1. DDP5.1H.264 粘连编码拆分
+        glued = moviepilot_rust.parse_metainfo_fast(
+            "Glued.Codec.S01E01.2024.1080p.WEB-DL.DDP5.1H.264-ADWeb.mkv", None, options
+        )
+        self.assertEqual(glued["audio_encode"], "DDP 5.1")
+        self.assertEqual(glued["video_encode"], "H264")
+
+        # 2. x.265 / x.264 大小写统一
+        dot_x265 = moviepilot_rust.parse_metainfo_fast(
+            "Dot.Codec.2024.1080p.BluRay.x.265.10bit.AAC-FRDS.mkv", None, options
+        )
+        self.assertEqual(dot_x265["video_encode"], "x265 10bit")
+        self.assertEqual(dot_x265["video_bit"], "10bit")
+
+        dot_x264 = moviepilot_rust.parse_metainfo_fast(
+            "Dot.Codec.2024.1080p.BluRay.x.264.AC3-CMCT.mkv", None, options
+        )
+        self.assertEqual(dot_x264["video_encode"], "x264")
+
+        # 3. EPSiLON 官组
+        epsilon = moviepilot_rust.parse_metainfo_fast(
+            "The.Dark.Knight.2008.2160p.UHD.BluRay.REMUX.HEVC.HDR.DTS-HD.MA.5.1-EPSiLON.mkv",
+            None,
+            options,
+        )
+        self.assertEqual(epsilon["resource_team"], "EPSiLON")
+
+        # 4. Blu-ray.UHD.DIY 词序
+        bd_diy = moviepilot_rust.parse_metainfo_fast(
+            "Top.Gun.Maverick.2022.2160p.Blu-ray.UHD.DIY.HEVC.TrueHD.7.1.Atmos-Group.mkv",
+            None,
+            options,
+        )
+        self.assertEqual(bd_diy["resource_type"], "UHD BluRay DIY")
+
+        # 5. VP9 / MP3 / ALAC / EAC3 幂等回读
+        vp9_eac3 = moviepilot_rust.parse_metainfo_fast(
+            "Movie.2024.1080p.WEB-DL.VP9.10bit.EAC3.5.1-GRP.mkv", None, options
+        )
+        self.assertEqual(vp9_eac3["video_encode"], "VP9 10bit")
+        self.assertEqual(vp9_eac3["audio_encode"], "EAC3 5.1")
+
+        mp3 = moviepilot_rust.parse_metainfo_fast(
+            "Movie.2024.1080p.WEB-DL.H264.MP3.2.0-GRP.mkv", None, options
+        )
+        self.assertEqual(mp3["audio_encode"], "MP3 2.0")
+
+        alac = moviepilot_rust.parse_metainfo_fast(
+            "Movie.2024.1080p.WEB-DL.H264.ALAC.2.0-GRP.mkv", None, options
+        )
+        self.assertEqual(alac["audio_encode"], "ALAC 2.0")
+
+        # 6. 范围混装包护栏（含父目录路径继承不污染单集正片）
+        for pack_title in [
+            "再见爱人4 全12期 含加更版/先导片 1080P WEB-DL",
+            "某综艺 第一季 1-12期 + 纯享",
+            "某综艺 第一季 第1-12期 附先导片",
+            "某综艺 S01E01-E12 含加更 1080p",
+            "某综艺 先导片+1-12期 1080p",
+        ]:
+            with self.subTest(pack_title=pack_title):
+                parsed = moviepilot_rust.parse_metainfo_fast(pack_title, None, options)
+                self.assertIsNone(parsed["content_variant"])
+
+        path_parsed = moviepilot_rust.parse_metainfo_path_fast(
+            "/downloads/某综艺 S01E01-E12 含加更/某综艺 第01期 1080P.mp4",
+            options,
+        )
+        self.assertIsNone(path_parsed["content_variant"])

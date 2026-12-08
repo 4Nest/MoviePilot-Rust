@@ -2104,11 +2104,20 @@ fn init_video_encode(
             token.to_lowercase()
         };
     } else if state.last_token_type == "videoencode"
-        && ((["264", "265"].contains(&token) && ["H", "X"].contains(&state.last_token.as_str()))
+        && ((["264", "265"].contains(&token)
+            && (state.last_token.eq_ignore_ascii_case("H")
+                || state.last_token.eq_ignore_ascii_case("X")))
             || (token.chars().all(|ch| ch.is_ascii_digit())
                 && ["VC", "MPEG"].contains(&state.last_token.as_str())))
     {
-        meta.video_encode = Some(format!("{}{}", state.last_token, token));
+        let codec = format!("{}{}", state.last_token, token);
+        meta.video_encode = Some(if meta.video_encode.as_deref() == Some("10bit") {
+            format!("{codec} 10bit")
+        } else {
+            codec.clone()
+        });
+        state.continue_flag = false;
+        state.last_token = codec;
     } else if token.eq_ignore_ascii_case("10BIT") {
         state.last_token_type = "videoencode".to_string();
         meta.video_encode = Some(if let Some(existing) = meta.video_encode.as_ref() {
@@ -5834,5 +5843,103 @@ mod tests {
             true,
         );
         assert_eq!(ma10p.video_bit.as_deref(), Some("10bit"));
+    }
+
+    #[test]
+    fn fixes_audit_p0_p1_glued_dot_codec_diy_codecs_and_epsilon() {
+        let options = ParseOptions::cached_from_input(super::super::ParseOptionsInput {
+            release_groups: "ADWeb|FRDS|CMCT|EPSiLON".to_string(),
+            ..Default::default()
+        });
+
+        // 1. DDP5.1H.264 粘连拆分（去多余 \b）
+        let glued = build_meta_info(
+            "Glued.Codec.S01E01.2024.1080p.WEB-DL.DDP5.1H.264-ADWeb.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(glued.audio_encode.as_deref(), Some("DDP 5.1"));
+        assert_eq!(glued.video_encode.as_deref(), Some("H264"));
+
+        // 2. x.265 / x.264 及 10bit.x.265 大小写统一
+        let dot_x265 = build_meta_info(
+            "Dot.Codec.2024.1080p.BluRay.x.265.10bit.AAC-FRDS.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dot_x265.video_encode.as_deref(), Some("x265 10bit"));
+        assert_eq!(dot_x265.video_bit.as_deref(), Some("10bit"));
+
+        let dot_x264 = build_meta_info(
+            "Dot.Codec.2024.1080p.BluRay.x.264.AC3-CMCT.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(dot_x264.video_encode.as_deref(), Some("x264"));
+
+        let pre_bit_x265 = build_meta_info(
+            "Dot.Codec.2024.1080p.BluRay.10bit.x.265.AAC-FRDS.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(pre_bit_x265.video_encode.as_deref(), Some("x265 10bit"));
+
+        // 3. EPSiLON 官组
+        let epsilon = build_meta_info(
+            "The.Dark.Knight.2008.2160p.UHD.BluRay.REMUX.HEVC.HDR.DTS-HD.MA.5.1-EPSiLON.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(epsilon.resource_team.as_deref(), Some("EPSiLON"));
+
+        // 4. Blu-ray.UHD.DIY 词序
+        let bd_uhd_diy = build_meta_info(
+            "Top.Gun.Maverick.2022.2160p.Blu-ray.UHD.DIY.HEVC.TrueHD.7.1.Atmos-Group.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(bd_uhd_diy.resource_type.as_deref(), Some("UHD BluRay DIY"));
+
+        // 5. VP9 / MP3 / ALAC / EAC3 幂等回读且不误伤普通片名
+        let vp9_eac3 = build_meta_info(
+            "Movie.2024.1080p.WEB-DL.VP9.10bit.EAC3.5.1-GRP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(vp9_eac3.video_encode.as_deref(), Some("VP9 10bit"));
+        assert_eq!(vp9_eac3.video_bit.as_deref(), Some("10bit"));
+        assert_eq!(vp9_eac3.audio_encode.as_deref(), Some("EAC3 5.1"));
+
+        let mp3 = build_meta_info(
+            "Movie.2024.1080p.WEB-DL.H264.MP3.2.0-GRP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(mp3.audio_encode.as_deref(), Some("MP3 2.0"));
+
+        let alac = build_meta_info(
+            "Movie.2024.1080p.WEB-DL.H264.ALAC.2.0-GRP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(alac.audio_encode.as_deref(), Some("ALAC 2.0"));
+
+        let title_guard = build_meta_info(
+            "VP9.Documentary.2024.1080p.WEB-DL.H264.AAC-GRP.mkv",
+            None,
+            &options,
+            true,
+        );
+        assert_eq!(title_guard.en_name.as_deref(), Some("Vp9 Documentary"));
+        assert_eq!(title_guard.video_encode.as_deref(), Some("H264"));
     }
 }

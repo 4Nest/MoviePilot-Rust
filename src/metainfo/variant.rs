@@ -168,7 +168,7 @@ static WESTERN_SLOT_EXCLUDE_RE: Lazy<LinearRegex> = Lazy::new(|| {
         r"(?:^|[^A-Za-z0-9])(?:",
         r"AMZN|NF|DSNP|ATVP|HULU|PBS|CBC|ITV|ITVX|DISC|",
         r"RAWR|NTb|FLUX|BTN|DARKFLiX|EDITH|PCOK|HMAX|PMTP|ALL4|BBC|SAiNT|ZdS|",
-        r"TEPES|SMURF|VARYG|CMRG|EVO|DON|CtrlHD|FraMeSToR|Kitsune|",
+        r"TEPES|SMURF|VARYG|CMRG|EVO|EPSiLON|DON|CtrlHD|FraMeSToR|Kitsune|",
         r"Netflix|Amazon|Disney|Hulu|Peacock|Paramount|Showtime|HBOMax|Apple[\s._\-]TV",
         r")(?:$|[^A-Za-z0-9])"
     ))
@@ -324,23 +324,68 @@ static ZH_FULL_SEASON_PACK_RE: Lazy<LinearRegex> = Lazy::new(|| {
     .unwrap()
 });
 
-/// 整季合集声明之前通过 `+`/`/`/`&`/`及`/`和` 并列连接的前置衍生项（如「先导片+全12期」）。
+/// 多集范围包声明（覆盖中文「1-12期」「第1-12期」「第1期-第12期」与英文「S01E01-E12」「S01E01-12」「E01-E12」）。
+static RANGE_EPISODE_PACK_RE: Lazy<LinearRegex> = Lazy::new(|| {
+    LinearRegexBuilder::new(concat!(
+        r"(?:^|[^0-9\-])(?P<cn_range>(?:第\s*)?[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]?\s*[-~～–—至]\s*(?:第\s*)?[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話])|",
+        r"(?:^|[^A-Za-z0-9])(?P<en_range>(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}(?:\s*[-~～–—至]\s*(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}|[-~～–—至]\d{1,3}))(?:$|[^A-Za-z0-9])"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+
+/// 多集范围包之后的混装附赠声明（如「含加更版/先导片」「+ 纯享」「附先导片」「含加更」）。
+static RANGE_PACK_MIXED_AFTER_RE: Lazy<LinearRegex> = Lazy::new(|| {
+    LinearRegexBuilder::new(concat!(
+        r"(?:内含|另附|附赠|附贈|附带|附帶|赠送|贈送|追加|含|附|带|帶)\s*\S|",
+        r"全花絮|导评|導評|",
+        r"[+＋/／&＆及和]\s*(?:先导片|超前营业|超前营夜|超前企划|超前彩蛋|超前探班|超长营业|",
+        r"特别加更|加更版?|加时版?|加码|舞台纯享版?|纯享版?|直拍|沉浸版|花絮(?:中字|字幕)?|",
+        r"番外|未播|彩蛋|特辑|精编版?|精剪版?|精华版?|衍生|抢[鲜先]版?|抢先逛|陪看|观演区|",
+        r"福利篇|会员精选|会员版|VIP版|评论|評論|导评|導評|Plus|Pure|Preview|Extra|Pilot|Bonus|Special)"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+
+/// 整季合集声明之前通过 `+`/`/`/`&`/`及`/`和` 并列连接的前置衍生项（如「先导片+全12期」「先导片+1-12期」）。
 static ZH_LEADING_JOINED_BONUS_RE: Lazy<LinearRegex> = Lazy::new(|| {
     LinearRegex::new(concat!(
         r"(?:(?:先导片|超前营业|超前营夜|超前企划|超前彩蛋|超前探班|加更版?|舞台纯享版?|纯享版?|花絮|番外|彩蛋|特辑|衍生|抢[鲜先]版?)",
-        r"\s*[+/／&＆及和]\s*)+$"
+        r"\s*[+＋/／&＆及和]\s*)+$"
     ))
     .unwrap()
 });
 
-/// 判断标题是否显式包含单集号（用于区分单集衍生与无单集号的整季合集包）。
-static TITLE_SINGLE_EPISODE_RE: Lazy<LinearRegex> = Lazy::new(|| {
+/// 定位标题中的季集标记（配合范围连接前后缀判定，精确区分独立单集与 `S01E01-E12` 多集范围）。
+static TITLE_EPISODE_TOKEN_RE: Lazy<LinearRegex> = Lazy::new(|| {
     LinearRegexBuilder::new(
-        r"(?:^|[^A-Za-z0-9])(?:S\d{1,4}[\s._\-]?EP?\d{1,4}|EP?\d{1,4})(?:$|[^A-Za-z0-9])",
+        r"(?:^|[^A-Za-z0-9])(?P<ep>S\d{1,4}[\s._\-]?EP?\d{1,4}|EP?\d{1,4})(?:$|[^A-Za-z0-9])",
     )
     .case_insensitive(true)
     .build()
     .unwrap()
+});
+
+/// 判断季集标记后是否紧跟多集范围连接后缀（如 `-E12`、`~EP12`、`-12`），排除 ` - 2160p` 等普通分隔。
+static EPISODE_RANGE_AFTER_RE: Lazy<LinearRegex> = Lazy::new(|| {
+    LinearRegexBuilder::new(concat!(
+        r"^(?:\s*[\-~～–—至]\s*(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}(?:$|[^0-9A-Za-z])|",
+        r"[\-~～–—至]\d{1,3}(?:$|[^0-9A-Za-z]))"
+    ))
+    .case_insensitive(true)
+    .build()
+    .unwrap()
+});
+
+/// 判断季集标记前是否紧接多集范围起始段（如 `S01E01-E12` 中 `E12` 之前的 `E01-`）。
+static EPISODE_RANGE_BEFORE_RE: Lazy<LinearRegex> = Lazy::new(|| {
+    LinearRegexBuilder::new(r"EP?\d{1,4}\s*[\-~～–—至]\s*$")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
 });
 
 /// 独立花絮碟/特典碟识别（不受整季包护栏短路）。
@@ -977,6 +1022,7 @@ const RENAMED_SLOT_GROUP_EXCLUDED: &[&str] = &[
     "don",
     "dream",
     "edith",
+    "epsilon",
     "evo",
     "flux",
     "framestor",
@@ -1160,6 +1206,50 @@ fn match_renamed_cn_slot(text: &str) -> Option<String> {
     None
 }
 
+/// 判断标题是否包含独立的单集号（排除 `S01E01-E12`、`S01E01-12`、`E01~E12` 等多集范围标记）。
+fn has_single_episode_marker(text: &str) -> bool {
+    for cap in TITLE_EPISODE_TOKEN_RE.captures_iter(text) {
+        let Some(ep_m) = cap.name("ep") else {
+            continue;
+        };
+        let before = &text[..ep_m.start()];
+        let after = &text[ep_m.end()..];
+        if !EPISODE_RANGE_AFTER_RE.is_match(after) && !EPISODE_RANGE_BEFORE_RE.is_match(before) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断文本是否属于正片整季/范围混装包，若是则返回主包标记结束字节位置（用于拦截其后的混装衍生词）。
+fn find_main_season_pack_end(text: &str) -> Option<usize> {
+    if has_single_episode_marker(text) || STANDALONE_BONUS_DISC_RE.is_match(text) {
+        return None;
+    }
+    if let Some(pack_m) = ZH_FULL_SEASON_PACK_RE.find(text) {
+        let prefix = &text[..pack_m.start()];
+        let prefix_clean = ZH_LEADING_JOINED_BONUS_RE.replace(prefix, "");
+        if !ZH_VARIANT_RE.is_match(&prefix_clean) {
+            return Some(pack_m.end());
+        }
+    }
+    for cap in RANGE_EPISODE_PACK_RE.captures_iter(text) {
+        let Some(range_m) = cap.name("cn_range").or_else(|| cap.name("en_range")) else {
+            continue;
+        };
+        let prefix = &text[..range_m.start()];
+        let prefix_clean = ZH_LEADING_JOINED_BONUS_RE.replace(prefix, "");
+        let stripped_leading = prefix_clean.len() != prefix.len();
+        let after = &text[range_m.end()..];
+        if !ZH_VARIANT_RE.is_match(&prefix_clean)
+            && (stripped_leading || RANGE_PACK_MIXED_AFTER_RE.is_match(after))
+        {
+            return Some(range_m.end());
+        }
+    }
+    None
+}
+
 /// 判断标题是否包含独立的 `SxxE00`（排除 `E001` 与 `S01E00-E12` 整季区间）。
 fn has_standalone_episode_zero(text: &str) -> bool {
     for cap in EPISODE_ZERO_RE.captures_iter(text) {
@@ -1195,18 +1285,23 @@ pub(super) fn match_content_variant(
         }
     }
 
+    // 预判定整季/范围混装包位置（覆盖全12期含加更、1-12期+纯享、第1-12期附先导片、S01E01-E12含加更等）
+    let main_season_pack_end = find_main_season_pack_end(text);
+
     // 优先级 2：高确定性英文变体（先走纯 ASCII Teddy SIMD 快速预检）
     if EN_VARIANT_HINT_RE.is_match(text) {
         if let Some(se_cap) = SE_ANCHOR_RE.captures(text) {
             if let Some(se_token) = se_cap.get(1) {
                 let tail_start = se_token.end();
                 let tail = &text[tail_start..];
-                // 2a. 季集之后的多词短语与高置信变体词（兼容 S01E04Preview 等紧贴写法，拦截 Plus.One/Pure.Evil/Extra.Credit）
+                // 2a. 季集之后的多词短语与高置信变体词（兼容 S01E04Preview 等紧贴写法，拦截 Plus.One/Pure.Evil/Extra.Credit 与混装包后附赠词）
                 let mut offset = 0;
                 while let Some(cap) = POST_SE_HIGH_CONF_EN_RE.captures_at(tail, offset) {
                     if let Some(tok) = cap.name("token") {
                         let raw = tok.as_str();
-                        if !is_false_plus_match(text, tail_start + tok.start(), raw)
+                        let abs_start = tail_start + tok.start();
+                        if main_season_pack_end.is_none_or(|end| abs_start < end)
+                            && !is_false_plus_match(text, abs_start, raw)
                             && !is_false_en_episode_phrase(tail, tok.start(), tok.end(), raw, title)
                         {
                             return Some(canonicalize_en_token(raw));
@@ -1222,7 +1317,9 @@ pub(super) fn match_content_variant(
                         if let Some(tok) = cap.name("token") {
                             let raw = tok.as_str();
                             let canonical = canonicalize_en_token(raw);
-                            if !is_false_plus_match(text, tail_start + tok.start(), raw)
+                            let abs_start = tail_start + tok.start();
+                            if main_season_pack_end.is_none_or(|end| abs_start < end)
+                                && !is_false_plus_match(text, abs_start, raw)
                                 && !is_western_risky_context_variant(
                                     &canonical,
                                     &tail[tok.end()..],
@@ -1242,7 +1339,9 @@ pub(super) fn match_content_variant(
         while let Some(cap) = PHRASE_EN_VARIANT_RE.captures_at(text, offset) {
             if let Some(tok) = cap.name("token") {
                 let raw = tok.as_str();
-                if !is_false_plus_match(text, tok.start(), raw) {
+                if main_season_pack_end.is_none_or(|end| tok.start() < end)
+                    && !is_false_plus_match(text, tok.start(), raw)
+                {
                     return Some(canonicalize_en_token(raw));
                 }
                 offset = tok.end();
@@ -1260,21 +1359,12 @@ pub(super) fn match_content_variant(
         return Some(renamed_variant);
     }
 
-    // 优先级 4：中文高确定性词典（纯 ASCII 标题直接跳过；整季合集附赠声明如「全十期」「全集+加更版」「先导片+全12期」不误判为纯衍生）
-    if !text.is_ascii() {
-        let is_main_season_pack = ZH_FULL_SEASON_PACK_RE.find(text).is_some_and(|pack_m| {
-            let prefix = &text[..pack_m.start()];
-            let prefix_clean = ZH_LEADING_JOINED_BONUS_RE.replace(prefix, "");
-            !TITLE_SINGLE_EPISODE_RE.is_match(text)
-                && !STANDALONE_BONUS_DISC_RE.is_match(text)
-                && !ZH_VARIANT_RE.is_match(&prefix_clean)
-        });
-        if !is_main_season_pack {
-            for hit in ZH_VARIANT_RE.find_iter(text) {
-                let raw = hit.as_str();
-                if !is_false_pure_match(text, hit.start(), raw) {
-                    return Some(canonicalize_zh_token(raw));
-                }
+    // 优先级 4：中文高确定性词典（纯 ASCII 标题直接跳过；整季/范围混装包附赠声明不误判为纯衍生）
+    if !text.is_ascii() && main_season_pack_end.is_none() {
+        for hit in ZH_VARIANT_RE.find_iter(text) {
+            let raw = hit.as_str();
+            if !is_false_pure_match(text, hit.start(), raw) {
+                return Some(canonicalize_zh_token(raw));
             }
         }
     }
@@ -1796,9 +1886,35 @@ mod tests {
             "Show.S01E05.Pure.Evil.1080p.AMZN.WEB-DL.H264-NTb.mkv",
             "Show.S01E05.Extra.Credit.1080p.NF.WEB-DL.H264-FLUX.mkv",
             "Show.E00-E12.2025.1080p.WEB-DL-ADWeb.mkv",
+            // 整季/范围混装包护栏（覆盖 全12期含加更版/先导片、1-12期+纯享、第1-12期附先导片、S01E01-E12含加更 等）
+            "再见爱人4 全12期 含加更版/先导片 1080P WEB-DL",
+            "某综艺 第一季 1-12期 + 纯享",
+            "某综艺 第一季 第1-12期 附先导片",
+            "某综艺 S01E01-E12 含加更 1080p",
+            "某综艺 S01E01-E12 含加更版/先导片 1080p",
+            "某综艺 S01E01-E12 + 纯享 1080p",
+            "某综艺 S01E01-E12 附先导片 1080p",
+            "某综艺 先导片+1-12期 1080p",
+            "某综艺 先导片+S01E01-E12 1080p",
+            "Show.S01E01-E12.2024.1080p.WEB-DL 含Plus",
+            "Breaking.Bad.S01E01.Pilot.2160p.UHD.BluRay.REMUX-EPSiLON.mkv",
+            "暗黑 - S01E01 - 2160p [EPSiLON].mkv",
         ];
         for title in negatives {
             assert_eq!(match_content_variant(title, &empty), None, "title={title}");
         }
+        // 纯衍生范围包（无混装连接词或前置衍生词）继续保留变体识别
+        assert_eq!(
+            match_content_variant("奔跑吧 第01-02期 加更版 1080p", &empty).as_deref(),
+            Some("Plus")
+        );
+        assert_eq!(
+            match_content_variant("奔跑吧 S14E01-E02 加更版 1080p", &empty).as_deref(),
+            Some("Plus")
+        );
+        assert_eq!(
+            match_content_variant("现在就出发 加更版 1-12期 2160p-ADWeb", &empty).as_deref(),
+            Some("Plus")
+        );
     }
 }

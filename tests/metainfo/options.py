@@ -132,6 +132,7 @@ RELEASE_GROUPS = {
         "B(?:MDru|eyondHD|TN)",
         "C(?:fandora|trlhd|MRG)",
         "DON",
+        "EPSiLON",
         "EVO",
         "FLUX",
         "HONE(?:yG|)",
